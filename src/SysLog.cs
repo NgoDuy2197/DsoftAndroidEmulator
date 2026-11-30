@@ -1,5 +1,7 @@
 using System; // DateTime, IntPtr, Environment
+using System.Collections.Generic; // List
 using System.Diagnostics; // Process
+using System.Linq; // Where
 using System.Runtime.InteropServices; // DllImport, StructLayout
 using System.Text; // StringBuilder
 using System.Windows.Forms; // NativeWindow, Message, SystemInformation
@@ -7,7 +9,7 @@ using Microsoft.Win32; // SystemEvents
 
 namespace DsoftEmu
 {
-    /// <summary>Ghi vào app.log các sự kiện Windows (kết nối/ngắt từ xa, khoá máy, ngủ/thức, đăng xuất)
+    /// <summary>Ghi vào log các sự kiện Windows (kết nối/ngắt từ xa, khoá máy, ngủ/thức, đăng xuất)
     /// và chụp trạng thái lúc emulator bị đóng ngoài ý muốn - để đối chiếu nguyên nhân.</summary>
     public static class SysLog
     {
@@ -16,6 +18,15 @@ namespace DsoftEmu
         static volatile string lastEvt = "không có"; // Sự kiện phiên gần nhất
         static DateTime lastEvtAt = DateTime.MinValue;
 
+        // Loại sự kiện (cho giám sát / Discord)
+        public const int Suspend = 1, Resume = 2, RemoteDisconnect = 3, RemoteConnect = 4, ConsoleDisconnect = 5, ConsoleConnect = 6,
+                         Lock = 7, Unlock = 8, DisplayOff = 9, DisplayOn = 10, DisplayDim = 11, Ending = 12, GpuDriver = 13, Other = 0;
+        /// <summary>Phát mỗi khi có sự kiện Windows (loại, mô tả). Gọi trên luồng giao diện.</summary>
+        public static event Action<int, string> Changed;
+        static readonly List<KeyValuePair<DateTime, string>> recent = new List<KeyValuePair<DateTime, string>>(); // 40 sự kiện gần nhất
+        static readonly Guid ConsoleDisplayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); // GUID_CONSOLE_DISPLAY_STATE
+        public static DateTime SuspendAt = DateTime.MinValue; // Lúc PC bắt đầu ngủ
+
         public static void Init()
         {
             try
@@ -23,18 +34,124 @@ namespace DsoftEmu
                 sink = new Sink();
                 sink.CreateHandle(new CreateParams());
                 if (!WTSRegisterSessionNotification(sink.Handle, 1)) Log.I("[sys] Không đăng ký được sự kiện phiên Windows.");
+                var g = ConsoleDisplayState;
+                if (RegisterPowerSettingNotification(sink.Handle, ref g, 0) == IntPtr.Zero) Log.I("[sys] Không đăng ký được sự kiện bật/tắt màn hình.");
             }
             catch (Exception ex) { Log.I("[sys] Lỗi đăng ký sự kiện phiên: " + ex.Message); }
-            SystemEvents.PowerModeChanged += (s, e) => Note("Nguồn: " + (e.Mode == PowerModes.Suspend ? "NGỦ (sleep/hibernate)" : e.Mode == PowerModes.Resume ? "THỨC DẬY" : "đổi chế độ pin/sạc"));
-            SystemEvents.SessionEnding += (s, e) => Note("Windows sắp " + (e.Reason == SessionEndReasons.Logoff ? "ĐĂNG XUẤT" : "TẮT/KHỞI ĐỘNG LẠI"));
-            SystemEvents.DisplaySettingsChanged += (s, e) => Note("Đổi màn hình/độ phân giải: " + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width + "x" + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height);
+            SystemEvents.PowerModeChanged += (s, e) =>
+            {
+                if (e.Mode == PowerModes.Suspend) { SuspendAt = DateTime.Now; Note(Suspend, "Nguồn: PC NGỦ (sleep/hibernate)"); }
+                else if (e.Mode == PowerModes.Resume) Note(Resume, "Nguồn: PC THỨC DẬY" + (SuspendAt != DateTime.MinValue ? " (ngủ từ " + SuspendAt.ToString("HH:mm:ss") + ")" : ""));
+                else Note(Other, "Nguồn: đổi chế độ pin/sạc (" + (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online ? "đang cắm sạc" : "đang dùng PIN") + ")");
+            };
+            SystemEvents.SessionEnding += (s, e) => Note(Ending, "Windows sắp " + (e.Reason == SessionEndReasons.Logoff ? "ĐĂNG XUẤT" : "TẮT/KHỞI ĐỘNG LẠI"));
+            SystemEvents.DisplaySettingsChanged += (s, e) => Note(Other, "Đổi màn hình/độ phân giải: " + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width + "x" + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height);
             Log.I("[sys] Phiên Windows: " + (SystemInformation.TerminalServerSession ? "ĐIỀU KHIỂN TỪ XA (RDP)" : "tại máy") + ", session " + Process.GetCurrentProcess().SessionId);
+            WatchGpuEvents();
         }
 
-        static void Note(string what)
+        // ---------- Theo dõi GPU: driver đồ hoạ reset / lỗi (Event Log System) + trạng thái phiên / màn hình / card ----------
+        static volatile bool locked; // Đang khoá máy (theo sự kiện phiên)
+        // Nguồn sự kiện driver đồ hoạ trong Event Log System: Display 4101 = driver bị reset (TDR); nvlddmkm/amdkmdag/igfx* = driver hãng
+        static readonly string[] GpuSources = { "Display", "nvlddmkm", "amdkmdag", "amdwddmg", "igfx", "igfxn", "igfxnd", "igfxcui", "Microsoft-Windows-DxgKrnl", "dxgkrnl" };
+        static bool IsGpuSource(string s) { return s != null && GpuSources.Any(g => string.Equals(g, s, StringComparison.OrdinalIgnoreCase)); }
+
+        static void WatchGpuEvents()
         {
+            try
+            {
+                var el = new EventLog("System");
+                el.EntryWritten += (s, e) =>
+                {
+                    try
+                    {
+                        var en = e.Entry;
+                        if (!IsGpuSource(en.Source)) return;
+                        if (en.EntryType != EventLogEntryType.Error && en.EntryType != EventLogEntryType.Warning) return; // Bỏ tin thông thường
+                        string msg = (en.Message ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                        if (msg.Length > 220) msg = msg.Substring(0, 220) + "...";
+                        Note(GpuDriver, "GPU/Driver đồ hoạ: " + en.Source + " #" + (en.InstanceId & 0xFFFF) + " " + msg);
+                    }
+                    catch { }
+                };
+                el.EnableRaisingEvents = true;
+            }
+            catch (Exception ex) { Log.I("[gpu] Không theo dõi được Event Log System: " + ex.Message); }
+            // Lịch sử 3 ngày: driver đồ hoạ bị reset bao nhiêu lần, lúc nào
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    string prov = string.Join(" or ", GpuSources.Select(g => "@Name='" + g + "'"));
+                    var q = new System.Diagnostics.Eventing.Reader.EventLogQuery("System", System.Diagnostics.Eventing.Reader.PathType.LogName,
+                        "*[System[Provider[" + prov + "] and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 259200000]]]");
+                    var l = new List<string>();
+                    using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(q))
+                        for (var ev = r.ReadEvent(); ev != null; ev = r.ReadEvent())
+                            using (ev) l.Add((ev.TimeCreated.HasValue ? ev.TimeCreated.Value.ToString("dd/MM HH:mm:ss") : "?") + " " + ev.ProviderName + " #" + ev.Id);
+                    Log.I("[gpu] Event Log 3 ngày qua: " + (l.Count == 0 ? "không có lỗi / reset driver đồ hoạ" : l.Count + " sự kiện driver đồ hoạ: " + string.Join("; ", l.Skip(Math.Max(0, l.Count - 15)))));
+                }
+                catch (Exception ex) { Log.I("[gpu] Không đọc được lịch sử Event Log: " + ex.Message); }
+            });
+        }
+
+        /// <summary>Trạng thái màn hình gần nhất: BẬT / TẮT / MỜ / ?</summary>
+        public static string DisplayText { get { int d = lastDisplay; return d == 0 ? "TẮT" : d == 1 ? "BẬT" : d == 2 ? "MỜ" : "?"; } }
+
+        /// <summary>Bối cảnh GPU: phiên (RDP / tại máy, đang ngắt), khoá máy, màn hình, idle, [card đồ hoạ + trạng thái driver].</summary>
+        public static string GpuContext(bool adapters)
+        {
+            var sb = new StringBuilder();
+            sb.Append("phiên ").Append(SystemInformation.TerminalServerSession ? "RDP" : "tại máy");
+            if (SessionDisconnected) sb.Append(" ĐANG NGẮT");
+            sb.Append(locked ? ", ĐANG KHOÁ" : ", không khoá").Append(", màn hình ").Append(DisplayText);
+            double idle = IdleSeconds; if (idle >= 0) sb.Append(", không chạm chuột/phím ").Append((int)(idle / 60)).Append(" phút");
+            if (adapters) sb.Append("; card: ").Append(Adapters());
+            return sb.ToString();
+        }
+
+        /// <summary>Card đồ hoạ theo WMI: tên [trạng thái, mã lỗi Device Manager, driver]. Mã lỗi 43 / 22 / 45 = card bị lỗi / tắt / rút.</summary>
+        public static string Adapters()
+        {
+            try
+            {
+                var l = new List<string>();
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT Name, Status, ConfigManagerErrorCode, DriverVersion FROM Win32_VideoController"))
+                    foreach (System.Management.ManagementObject o in s.Get())
+                        using (o)
+                        {
+                            uint code = o["ConfigManagerErrorCode"] == null ? 0 : Convert.ToUInt32(o["ConfigManagerErrorCode"]);
+                            l.Add(o["Name"] + " [" + o["Status"] + (code != 0 ? ", LỖI mã " + code : "") + ", driver " + o["DriverVersion"] + "]");
+                        }
+                return l.Count == 0 ? "không thấy" : string.Join("; ", l);
+            }
+            catch (Exception ex) { return "lỗi WMI: " + ex.Message; }
+        }
+
+        static void Note(int kind, string what)
+        {
+            if (kind == Lock) locked = true; else if (kind == Unlock) locked = false;
             lastEvt = what; lastEvtAt = DateTime.Now;
+            lock (recent) { recent.Add(new KeyValuePair<DateTime, string>(lastEvtAt, what)); if (recent.Count > 40) recent.RemoveAt(0); }
             Log.I("[sys] " + what);
+            var h = Changed;
+            if (h != null) try { h(kind, what); } catch (Exception ex) { Log.I("[sys] xử lý sự kiện lỗi: " + ex.Message); }
+        }
+
+        /// <summary>Các sự kiện Windows trong khoảng thời gian gần đây (để kèm vào cảnh báo mất mạng / treo). Rỗng nếu không có.</summary>
+        public static string Recent(TimeSpan within)
+        {
+            var from = DateTime.Now - within;
+            lock (recent)
+            {
+                var l = recent.Where(x => x.Key >= from).Select(x => x.Value.Replace("Nguồn: ", "") + " lúc " + x.Key.ToString("HH:mm:ss")).ToList();
+                return l.Count == 0 ? "" : string.Join("; ", l);
+            }
+        }
+
+        static int WtsKind(int code)
+        {
+            switch (code) { case 1: return ConsoleConnect; case 2: return ConsoleDisconnect; case 3: return RemoteConnect; case 4: return RemoteDisconnect; case 7: return Lock; case 8: return Unlock; default: return Other; }
         }
 
         static string Wts(int code)
@@ -51,6 +168,36 @@ namespace DsoftEmu
                 case 8: return "Mở khoá (unlock)";
                 case 9: return "Đổi chế độ điều khiển từ xa (remote control)";
                 default: return "Sự kiện phiên " + code;
+            }
+        }
+
+        /// <summary>Số giây kể từ lần chạm chuột/phím gần nhất trong phiên này (khoá máy / RDP đã ngắt thì tăng mãi). -1 nếu không đọc được.</summary>
+        public static double IdleSeconds
+        {
+            get
+            {
+                try
+                {
+                    var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+                    if (GetLastInputInfo(ref li)) return ((uint)Environment.TickCount - li.dwTime) / 1000.0;
+                }
+                catch { }
+                return -1;
+            }
+        }
+
+        /// <summary>Phiên Windows của app đang ở trạng thái Disconnected (đóng RDP mà không đăng xuất): không có màn hình / GPU thật.</summary>
+        public static bool SessionDisconnected
+        {
+            get
+            {
+                IntPtr buf; uint len;
+                try
+                {
+                    if (!WTSQuerySessionInformation(IntPtr.Zero, -1, 8 /* WTSConnectState */, out buf, out len)) return false;
+                    try { return Marshal.ReadInt32(buf) == 4; /* WTSDisconnected */ } finally { WTSFreeMemory(buf); }
+                }
+                catch { return false; }
             }
         }
 
@@ -74,6 +221,7 @@ namespace DsoftEmu
             }
             catch { }
             sb.Append("; phiên: ").Append(SystemInformation.TerminalServerSession ? "từ xa (RDP)" : "tại máy");
+            if (SessionDisconnected) sb.Append(" - ĐANG NGẮT (không có màn hình/GPU)");
             if (lastEvtAt != DateTime.MinValue) sb.Append("; sự kiện Windows gần nhất: ").Append(lastEvt).Append(" lúc ").Append(lastEvtAt.ToString("dd/MM HH:mm:ss"));
             return sb.ToString();
         }
@@ -82,16 +230,38 @@ namespace DsoftEmu
         {
             protected override void WndProc(ref Message m)
             {
-                if (m.Msg == WM_WTSSESSION_CHANGE) Note(Wts(m.WParam.ToInt32()));
+                if (m.Msg == WM_WTSSESSION_CHANGE) Note(WtsKind(m.WParam.ToInt32()), Wts(m.WParam.ToInt32()));
+                else if (m.Msg == 0x218 && m.WParam.ToInt32() == 0x8013 && m.LParam != IntPtr.Zero) // WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE
+                {
+                    try
+                    {
+                        var ps = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(m.LParam, typeof(POWERBROADCAST_SETTING));
+                        if (ps.PowerSetting == ConsoleDisplayState)
+                        {
+                            int st = Marshal.ReadInt32(m.LParam, 20); // Data (DWORD) ngay sau Guid(16) + DataLength(4)
+                            if (st != lastDisplay)
+                            {
+                                bool first = lastDisplay < 0; lastDisplay = st;
+                                if (!first) Note(st == 0 ? DisplayOff : st == 1 ? DisplayOn : DisplayDim, "Màn hình " + (st == 0 ? "TẮT" : st == 1 ? "BẬT" : "MỜ (sắp tắt)"));
+                            }
+                        }
+                    }
+                    catch { }
+                }
                 base.WndProc(ref m);
             }
         }
 
+        static int lastDisplay = -1; // Trạng thái màn hình gần nhất (Windows gửi 1 lần ngay khi đăng ký -> không ghi lần đó)
+        [StructLayout(LayoutKind.Sequential)] struct POWERBROADCAST_SETTING { public Guid PowerSetting; public uint DataLength; }
+        [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
         [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
         [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO p);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("wtsapi32.dll")] static extern bool WTSRegisterSessionNotification(IntPtr h, int flags);
+        [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformation(IntPtr server, int session, int cls, out IntPtr buf, out uint len);
+        [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
     }
 }

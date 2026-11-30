@@ -76,6 +76,8 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
 
         static void Fire() { var h = Changed; if (h != null) h(); } // Gọi sự kiện Changed an toàn (chép ra biến tạm trước)
 
+        public static int StatStarts, StatLoops; // Số lần chạy macro / số vòng đã xong (không tính combo phím) - cho tin tóm tắt
+
         /// <summary>Số macro người dùng đang chạy (không tính combo/repeat của map phím).</summary>
         public static int UserCount { get { lock (running) return running.Keys.Count(k => !k.StartsWith("phím ")); } }
 
@@ -119,6 +121,7 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
         static void Run(Macro m, TouchService t, long id, CancellationTokenSource cts)
         {
             var ct = cts.Token; // Token huỷ để truyền vào các thao tác chờ
+            if (!m.Quiet) Interlocked.Increment(ref StatStarts);
             if (!m.Quiet) Log.I("▶ Macro '" + m.Name + "' chạy (" + (m.Loop == 0 ? "vô hạn" : m.Loop + " vòng") + ")"); // Ghi log bắt đầu
             int iter = 0; // Số vòng đã chạy
             try
@@ -155,6 +158,7 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
                                 break;
                         }
                     }
+                    if (!m.Quiet) Interlocked.Increment(ref StatLoops); // Thống kê cho tin tóm tắt hằng ngày
                     if (m.BreakPct > 0 && Human.Chance(m.BreakPct)) // Cuối vòng: tung xác suất nghỉ dài
                     {
                         int ms = Human.Between(m.BreakMin, m.BreakMax); // Thời gian nghỉ ngẫu nhiên

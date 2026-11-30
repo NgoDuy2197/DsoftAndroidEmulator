@@ -136,7 +136,105 @@ namespace DsoftEmu // Không gian tên chung của app
         int shotMinApplied = -1;
 
         public Watchdog(Settings s, Func<IList<EmulatorController>> machines, Func<EmulatorController, bool> adbReady)
-        { S = s; this.machines = machines; this.adbReady = adbReady; }
+        { S = s; this.machines = machines; this.adbReady = adbReady; SysLog.Changed += OnSys; }
+
+        // ---------- Thống kê cho tin tóm tắt hằng ngày (trong RAM, tính từ lúc mở app / lần tóm tắt trước) ----------
+        class Day
+        {
+            public DateTime Since = DateTime.Now;
+            public Dictionary<string, double> RunSec = new Dictionary<string, double>(); // Máy -> số giây chạy
+            public int Crash, Closed, Hang, Freeze, PcNet, DroidNet, Gpu, Sleep, RdpDrop;
+            public double PcNetSec; // Tổng thời gian PC mất mạng
+            public int MacroStarts0, MacroLoops0; // Mốc bộ đếm macro lúc bắt đầu kỳ
+        }
+        Day day = NewDay();
+        DateTime lastTick = DateTime.Now;
+        static Day NewDay() { return new Day { MacroStarts0 = MacroRunner.StatStarts, MacroLoops0 = MacroRunner.StatLoops }; }
+        // Giờ gửi tóm tắt "HH:mm" (rỗng = tắt)
+        TimeSpan? DailyAt
+        {
+            get { TimeSpan t; string v = S.Get("DailyAt", "22:00").Trim(); return v.Length > 0 && TimeSpan.TryParse(v, out t) && t < TimeSpan.FromDays(1) ? t : (TimeSpan?)null; }
+        }
+        bool PowerAlerts { get { return S.GetBool("PowerAlerts", true); } }
+        // Ngữ cảnh: sự kiện Windows trong 10 phút trước (màn hình tắt, ngủ, RDP...) - để đoán nguyên nhân mất mạng / treo
+        static string Ctx() { string r = SysLog.Recent(TimeSpan.FromMinutes(10)); return r.Length > 0 ? " · 10 phút trước có: " + r : ""; }
+
+        // Sự kiện Windows (luồng giao diện): đếm + báo Discord những sự kiện ảnh hưởng tới treo máy
+        void OnSys(int kind, string text)
+        {
+            if (kind == SysLog.Suspend) day.Sleep++;
+            if (kind == SysLog.RemoteDisconnect) day.RdpDrop++;
+            if (!Enabled || !Alerts || !PowerAlerts) return;
+            bool running = All.Any(e => e.Running);
+            if (!running) return;
+            switch (kind)
+            {
+                case SysLog.Suspend:
+                    Alert("💤", "PC sắp NGỦ → giả lập, macro và mạng sẽ dừng (tin này gửi khi PC thức dậy)", null, false);
+                    break;
+                case SysLog.Resume:
+                    Alert("☀️", "PC thức dậy" + (SysLog.SuspendAt != DateTime.MinValue ? " sau " + Dur(DateTime.Now - SysLog.SuspendAt) + " ngủ" : "") + ". Mạng Android có thể cần ⇄ Làm mới mạng", null, false);
+                    break;
+                case SysLog.RemoteDisconnect:
+                    Alert("🟠", "Phiên RDP bị NGẮT (đóng cửa sổ RDP) → giả lập có thể mất GPU / đứng hình. Lần sau dùng nút \"Ngắt RDP giữ phiên\" (Cấu hình → Treo máy)", null, false);
+                    break;
+                case SysLog.Ending:
+                    Alert("🔴", text + " → giả lập sẽ bị đóng", null, false);
+                    break;
+                case SysLog.GpuDriver:
+                    day.Gpu++;
+                    Alert("🟠", text + " → giả lập có thể đứng hình / crash. " + SysLog.GpuContext(false), null, false);
+                    break;
+            }
+        }
+
+        // Cộng thời gian chạy + gửi tóm tắt khi qua mốc giờ (gọi mỗi giây)
+        void DailyTick(DateTime now, IList<EmulatorController> all)
+        {
+            double dt = Math.Min(10, (now - lastTick).TotalSeconds); // PC ngủ / đứng lâu: không cộng khoảng trống
+            var prev = lastTick; lastTick = now;
+            foreach (var e in all.Where(x => x.Running))
+            {
+                double v; day.RunSec.TryGetValue(e.Label, out v); day.RunSec[e.Label] = v + Math.Max(0, dt);
+            }
+            var at = DailyAt;
+            if (at == null) return;
+            var mark = now.Date + at.Value;
+            if (!(prev < mark && now >= mark)) return; // Chỉ gửi đúng lúc đi qua mốc giờ
+            var d = day; day = NewDay();
+            var m = new Msg { At = now, Icon = "📋", Text = Summary(d, now) + Stats() };
+            if (all.Any(Shootable)) ShootAll(m, false);
+            Log.I("Tóm tắt hằng ngày: " + m.Text.Replace("\n", " | "));
+            Enqueue(m, true);
+        }
+
+        string Summary(Day d, DateTime now)
+        {
+            var sb = new StringBuilder("Tóm tắt từ " + d.Since.ToString("HH:mm dd/MM") + " (" + Dur(now - d.Since) + ")");
+            sb.Append("\n⏱ Chạy: ").Append(d.RunSec.Count == 0 ? "không máy nào" : string.Join(", ", d.RunSec.OrderBy(x => x.Key).Select(x => x.Key + " " + Dur(TimeSpan.FromSeconds(x.Value)))));
+            var bad = new List<string>();
+            if (d.Crash > 0) bad.Add("crash " + d.Crash);
+            if (d.Closed > 0) bad.Add("bị đóng " + d.Closed);
+            if (d.Hang > 0) bad.Add("emulator treo " + d.Hang);
+            if (d.Freeze > 0) bad.Add("đứng hình " + d.Freeze);
+            if (d.Gpu > 0) bad.Add("lỗi GPU " + d.Gpu);
+            if (d.PcNet > 0) bad.Add("PC mất mạng " + d.PcNet + " lần (" + Dur(TimeSpan.FromSeconds(d.PcNetSec)) + ")");
+            if (d.DroidNet > 0) bad.Add("Android mất mạng " + d.DroidNet);
+            if (d.Sleep > 0) bad.Add("PC ngủ " + d.Sleep);
+            if (d.RdpDrop > 0) bad.Add("ngắt RDP " + d.RdpDrop);
+            sb.Append("\n").Append(bad.Count == 0 ? "✅ Không có sự cố" : "⚠ " + string.Join(" · ", bad));
+            int ms = MacroRunner.StatStarts - d.MacroStarts0, ml = MacroRunner.StatLoops - d.MacroLoops0;
+            sb.Append("\n🤖 Macro: ").Append(ms == 0 && ml == 0 ? "không chạy" : ms + " lần bật, " + ml + " vòng xong");
+            return sb.ToString();
+        }
+
+        /// <summary>Gửi tóm tắt ngay (nút trên UI), không reset bộ đếm. Chạy ở luồng nền.</summary>
+        public void SendSummaryNow()
+        {
+            var m = new Msg { At = DateTime.Now, Icon = "📋", Text = Summary(day, DateTime.Now) + Stats() };
+            ShootAll(m, false);
+            Enqueue(m, true);
+        }
 
         // Cấu hình (đọc trực tiếp settings mỗi lần -> đổi trên UI là áp dụng ngay)
         public string Url { get { return S.Get("DiscordWebhook", "").Trim(); } }
@@ -178,7 +276,7 @@ namespace DsoftEmu // Không gian tên chung của app
             e.Booted += () => OnBooted(e);
             e.GpuFallback += () =>
             {
-                var s = St(e); Reset(s.Console); s.BootSlowSent = false; s.Crashed = true;
+                var s = St(e); Reset(s.Console); s.BootSlowSent = false; s.Crashed = true; day.Gpu++;
                 if (Enabled && Alerts) Alert("🟠", Who(e) + "GPU không dùng được (Android treo khi boot) · tự bật lại bằng swangle (vẽ bằng CPU)", null, false);
             };
         }
@@ -214,9 +312,10 @@ namespace DsoftEmu // Không gian tên chung của app
 
         void Tick()
         {
-            if (!Enabled) return;
+            if (!Enabled) { lastTick = DateTime.Now; return; }
             var now = DateTime.Now;
             var all = All;
+            try { DailyTick(now, all); } catch (Exception ex) { Log.I("Tóm tắt hằng ngày lỗi: " + ex.Message); }
 
             // Đổi chu kỳ chụp trên UI -> tính lại mốc chụp
             if (ShotMin != shotMinApplied) { shotMinApplied = ShotMin; nextShot = ShotMin > 0 ? now.AddMinutes(ShotMin) : DateTime.MaxValue; }
@@ -225,10 +324,7 @@ namespace DsoftEmu // Không gian tên chung của app
                 nextShot = now.AddMinutes(ShotMin);
                 if (all.Any(Shootable))
                 {
-                    string cap = "Ảnh định kỳ (mỗi " + ShotMin + " phút)";
-                    // Dòng tài nguyên: lỗi gì cũng bỏ qua, không được làm hỏng tin ảnh
-                    if (ShotStats) try { string r = ResourceLine(all); if (r.Length > 0) cap += "\n📊 " + r; } catch { }
-                    SendShot(cap, false);
+                    SendShot("Ảnh định kỳ (mỗi " + ShotMin + " phút)", false);
                 }
             }
 
@@ -259,8 +355,8 @@ namespace DsoftEmu // Không gian tên chung của app
         {
             long ms = PingHostMs();
             Track(pcNet, ms < 0, 2, 1,
-                () => Alert("🔴", "PC mất mạng (ping " + PingHost + " không phản hồi). Tin sẽ gửi bù khi có mạng lại.", null, false),
-                d => Alert("🟢", "PC có mạng lại · mất " + Dur(d), null, false));
+                () => { day.PcNet++; Alert("🔴", "PC mất mạng (ping " + PingHost + " không phản hồi). Tin sẽ gửi bù khi có mạng lại." + Ctx(), null, false); },
+                d => { day.PcNetSec += d.TotalSeconds; Alert("🟢", "PC có mạng lại · mất " + Dur(d) + Ctx(), null, false); });
             if (ms >= 0)
                 Track(pcSlow, ms >= SlowMs, 3, 3,
                     () => Alert("🟠", "Mạng PC chậm: ping " + ms + " ms (ngưỡng " + SlowMs + " ms)", null, false),
@@ -271,7 +367,7 @@ namespace DsoftEmu // Không gian tên chung của app
         {
             string r = e.EmuConsole("ping", 6000) ?? "";
             Track(St(e).Console, !r.Contains("OK"), 2, 1,
-                () => Alert("🔴", Who(e) + "Emulator không phản hồi (có thể bị treo)", e, true),
+                () => { day.Hang++; Alert("🔴", Who(e) + "Emulator không phản hồi (có thể bị treo)" + Ctx(), e, true); },
                 d => Alert("🟢", Who(e) + "Emulator phản hồi lại · treo " + Dur(d), null, false));
         }
 
@@ -280,9 +376,16 @@ namespace DsoftEmu // Không gian tên chung của app
             var s = St(e);
             // Chỉ khi máy bật ADB, Android đã boot và PC đang có mạng (PC mất mạng thì Android mất theo, không báo trùng)
             if (!adbReady(e) || !e.IsBooted || pcNet.Down || s.Console.Down) { if (s.DroidNet.Down && !adbReady(e)) Reset(s.DroidNet); return; }
-            string r = e.NewAdb().Shell("\"ping -c1 -W2 " + PingHost + " >/dev/null && echo NET_OK\"", 8000) ?? "";
+            // 2 phút đầu sau khi bật: Wi-Fi ảo chưa lên xong + adb hay "offline" -> chưa kiểm tra (trước đây báo nhầm sau mỗi lần boot)
+            if ((DateTime.Now - e.StartedAt).TotalSeconds < 120) return;
+            var adb = e.NewAdb();
+            string st = adb.State();
+            if (st != "device") return; // adb chưa kết nối / offline: không biết Android có mạng hay không -> không tính là mất mạng
+            string r = adb.Shell("\"ping -c1 -W2 " + PingHost + " >/dev/null && echo NET_OK || echo NET_FAIL\"", 8000) ?? "";
+            if (!r.Contains("NET_OK") && !r.Contains("NET_FAIL")) return; // Lệnh adb hỏng giữa chừng (không phải kết quả ping) -> bỏ qua lượt này
+            if (!r.Contains("NET_OK") && !s.DroidNet.Down) Log.I("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
             Track(s.DroidNet, !r.Contains("NET_OK"), 2, 1,
-                () => Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng.", e, false),
+                () => { day.DroidNet++; Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng." + Ctx(), e, false); },
                 d => Alert("🟢", Who(e) + "Android có mạng lại · mất " + Dur(d), null, false));
         }
 
@@ -303,8 +406,8 @@ namespace DsoftEmu // Không gian tên chung của app
                 var still = now - s.SameSince;
                 if (!s.Frozen && still.TotalMinutes >= fm)
                 {
-                    s.Frozen = true;
-                    var m = new Msg { At = now, Icon = "🟠", Text = Who(e) + "Màn hình đứng yên " + Dur(still) + " (game treo / mất kết nối / bị văng?)" };
+                    s.Frozen = true; day.Freeze++;
+                    var m = new Msg { At = now, Icon = "🟠", Text = Who(e) + "Màn hình đứng yên " + Dur(still) + " (game treo / mất kết nối / bị văng?)" + Ctx() };
                     Log.I("Giám sát: " + m.Text);
                     if (AlertShot && png != null) m.Shots.Add(new Shot { Label = e.Label, Png = png });
                     Enqueue(m, false);
@@ -341,6 +444,13 @@ namespace DsoftEmu // Không gian tên chung của app
             long d = 0;
             for (int i = 0; i < a.Length; i++) d += Math.Abs(a[i] - b[i]);
             return d < a.Length;
+        }
+
+        // "\n📊 ..." nối vào tin ảnh (định kỳ / thủ công / gửi thử); tắt tuỳ chọn hoặc lỗi gì thì trả rỗng - không làm hỏng tin chính
+        string Stats()
+        {
+            if (!ShotStats) return "";
+            try { string r = ResourceLine(All); return r.Length > 0 ? "\n📊 " + r : ""; } catch { return ""; }
         }
 
         // Dòng tài nguyên ngắn cho ảnh định kỳ; mục nào lấy được thì thêm
@@ -433,11 +543,12 @@ namespace DsoftEmu // Không gian tên chung của app
             var s = St(e);
             Reset(s.Console); Reset(s.DroidNet);
             s.Fp = null; s.Frozen = false;
+            if (unexpected) { if (code != 0) day.Crash++; else day.Closed++; }
             if (!unexpected || !Enabled || !Alerts) return;
-            bool restart = code != 0 && S.GetBool("AutoRestart", true);
+            bool restart = code != 0 && S.GetBool("AutoRestartCrash", false);
             s.Crashed = code != 0;
             if (code == 0) Alert("⚪", Who(e) + "Emulator đã bị đóng (không phải từ nút Dừng của app)", null, false);
-            else Alert("🔴", Who(e) + "Emulator crash (mã " + code + ")" + (restart ? " · đang tự khởi động lại" : ""), null, false);
+            else Alert("🔴", Who(e) + "Emulator crash (mã " + code + ")" + (restart ? " · đang tự khởi động lại" : "") + Ctx(), null, false);
         }
 
         void OnBooted(EmulatorController e)
@@ -468,7 +579,7 @@ namespace DsoftEmu // Không gian tên chung của app
         /// now = đánh thức luồng gửi ngay.</summary>
         public bool SendShot(string caption, bool now)
         {
-            var m = new Msg { At = DateTime.Now, Icon = "📷", Text = caption };
+            var m = new Msg { At = DateTime.Now, Icon = "📷", Text = caption + Stats() };
             ShootAll(m, true);
             if (m.Shots.Count == 0) return false;
             Enqueue(m, now);
@@ -502,7 +613,7 @@ namespace DsoftEmu // Không gian tên chung của app
         public string SendTest()
         {
             if (!Enabled) return "Webhook không hợp lệ (cần dạng https://discord.com/api/webhooks/...)";
-            var m = new Msg { At = DateTime.Now, Icon = "✅", Text = "Gửi thử từ DsoftEmu" };
+            var m = new Msg { At = DateTime.Now, Icon = "✅", Text = "Gửi thử từ DsoftEmu" + Stats() };
             ShootAll(m, false);
             if (m.Shots.Count == 0) m.Text += All.Any(x => x.Running) ? " (máy vừa bật / chưa chụp được nên không kèm ảnh)" : " (chưa có máy nào chạy nên không kèm ảnh)";
             Build(new List<Msg> { m }, m);

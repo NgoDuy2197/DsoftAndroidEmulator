@@ -3,23 +3,49 @@ using System.Collections.Generic; // Dictionary, IDictionary
 using System.Diagnostics; // Process, ProcessStartInfo để chạy chương trình ngoài
 using System.Globalization; // CultureInfo để đổi số sang chuỗi không phụ thuộc vùng
 using System.IO; // File, Directory, Path, FileInfo, MemoryStream
+using System.Linq; // Concat
 using System.Text; // StringBuilder, Encoding
 
 namespace DsoftEmu // Không gian tên chung của app
 {
-    /// <summary>Ghi log ra file logs\app.log và báo cho giao diện qua sự kiện Line.</summary>
+    /// <summary>Ghi log ra file theo ngày logs\yyyy-MM-dd.txt (tự xoá file cũ hơn KeepDays ngày) và báo cho giao diện qua sự kiện Line.</summary>
     public static class Log
     {
         public static event Action<string> Line; // Sự kiện báo mỗi dòng log mới (UI đăng ký để hiển thị)
         static readonly object lk = new object(); // Khoá để nhiều luồng ghi file không đè nhau
-        static string file; // Đường dẫn file log, null khi chưa Init
+        static string dir; // Thư mục log, null khi chưa Init
+        static DateTime day; // Ngày của file đang ghi (đổi ngày thì dọn log cũ)
+        public static int KeepDays = 14; // Giữ log bao nhiêu ngày (app đặt lại theo cấu hình LogKeepDays)
 
-        /// <summary>Khởi tạo thư mục log; xoá file log cũ nếu lớn hơn 4 MB.</summary>
-        public static void Init(string dir)
+        /// <summary>Thư mục chứa log.</summary>
+        public static string Dir { get { return dir; } }
+
+        /// <summary>Khởi tạo thư mục log.</summary>
+        public static void Init(string d)
         {
-            Directory.CreateDirectory(dir); // Tạo thư mục log nếu chưa có
-            file = Path.Combine(dir, "app.log"); // Ghép đường dẫn file app.log
-            try { if (File.Exists(file) && new FileInfo(file).Length > 4 * 1024 * 1024) File.Delete(file); } catch { } // File log > 4 MB thì xoá đi, lỗi thì bỏ qua
+            Directory.CreateDirectory(d); // Tạo thư mục log nếu chưa có
+            dir = d;
+            try { string old = Path.Combine(d, "app.log"); if (File.Exists(old) && new FileInfo(old).Length > 4 * 1024 * 1024) File.Delete(old); } catch { } // File log kiểu cũ quá lớn thì xoá
+        }
+
+        /// <summary>Xoá file log (yyyy-MM-dd.txt và app.log kiểu cũ) sửa lần cuối cũ hơn KeepDays ngày. Trả số file đã xoá.</summary>
+        public static int Cleanup()
+        {
+            if (dir == null || KeepDays <= 0) return 0;
+            int n = 0;
+            var limit = DateTime.Now.Date.AddDays(-KeepDays);
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir, "*.txt").Concat(Directory.GetFiles(dir, "app.log")))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    DateTime d;
+                    bool daily = DateTime.TryParseExact(name, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d);
+                    if ((daily && d < limit) || (!daily && name == "app" && File.GetLastWriteTime(f) < limit)) { try { File.Delete(f); n++; } catch { } }
+                }
+            }
+            catch { }
+            return n;
         }
 
         /// <summary>Ghi một dòng log kèm giờ và phát sự kiện Line.</summary>
@@ -28,7 +54,20 @@ namespace DsoftEmu // Không gian tên chung của app
             var now = DateTime.Now;
             string s = now.ToString("HH:mm:ss") + "  " + msg; // Gắn giờ:phút:giây vào đầu dòng (giao diện)
             string f = now.ToString("dd/MM HH:mm:ss") + "  " + msg; // File log có cả ngày để đối chiếu sự cố
-            lock (lk) { try { if (file != null) File.AppendAllText(file, f + Environment.NewLine); } catch { } } // Khoá rồi nối dòng vào file log, lỗi thì bỏ qua
+            bool newDay = false;
+            lock (lk)
+            {
+                try
+                {
+                    if (dir != null)
+                    {
+                        if (now.Date != day) { newDay = day != default(DateTime); day = now.Date; }
+                        File.AppendAllText(Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".txt"), f + Environment.NewLine);
+                    }
+                }
+                catch { }
+            }
+            if (newDay) Cleanup(); // Sang ngày mới: dọn log cũ
             var h = Line; // Chép sự kiện ra biến tạm để tránh bị gỡ giữa chừng
             if (h != null) h(s); // Có người đăng ký thì gọi báo dòng log
         }

@@ -619,6 +619,51 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
             if (show) LogI("[emu] " + line); // Hiện dòng lỗi
         }
 
+        // ---------- Ghi dấu GPU: để xem GPU gãy lúc nào / trong hoàn cảnh nào ----------
+        readonly List<string> gpuRing = new List<string>(); // 20 dòng GPU gần nhất của phiên (kèm giờ)
+        int gpuErrN; // Số dòng lỗi GPU trong phiên
+        DateTime gpuFirst = DateTime.MinValue, gpuCtxAt = DateTime.MinValue; // Lỗi GPU đầu tiên / lần ghi bối cảnh gần nhất
+
+        static readonly string[] GpuWords = { "gfxstream", "colorbuffer", "color buffer", "gles", "egl", "opengl", "wgl", "vulkan", "gpu", "d3d", "dxgi", "angle", "framebuffer", "texture", "shader", "renderer", "device lost", "context lost", "updatelayeredwindow", "not functioning" };
+        static readonly string[] GpuInfoMarks = { "Graphics backend", "Make:", "Model:", "Driver version:", "GPU #", "OpenGL", "emuglConfig_init", "remote 1", "Guest GLES Driver", "supportsNativeGLES", "Software OpenGL", "Falling back", "opengl32sw" };
+
+        void GpuTrace(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            string low = line.ToLowerInvariant();
+            bool early = (DateTime.Now - StartedAt).TotalSeconds < 90;
+            // Lúc khởi động: thông tin card / chế độ GL emulator chọn (ghi thẳng vào log app)
+            if (early && GpuInfoMarks.Any(m => line.Contains(m))) { LogI("[gpu] " + line.Trim()); return; }
+            if (!GpuWords.Any(w => low.Contains(w))) return;
+            bool err = low.Contains("error") || low.Contains("fatal") || low.Contains("failed") || low.Contains("bad ") || low.Contains("lost") || low.Contains("invalid");
+            string t = line.Trim(); if (t.Length > 220) t = "..." + t.Substring(t.Length - 220);
+            bool first = false, ctx = false; DateTime now = DateTime.Now; int n;
+            lock (gpuRing)
+            {
+                gpuRing.Add(now.ToString("HH:mm:ss") + " " + t); if (gpuRing.Count > 20) gpuRing.RemoveAt(0);
+                if (!err) return;
+                n = ++gpuErrN;
+                if (gpuFirst == DateTime.MinValue) { gpuFirst = now; first = true; }
+                if ((now - gpuCtxAt).TotalMinutes >= 10) { gpuCtxAt = now; ctx = true; } // Ghi bối cảnh tối đa 10 phút / lần
+            }
+            if (!ctx) return;
+            double up = (now - StartedAt).TotalMinutes;
+            // WMI + Event Log có thể chậm -> làm ở luồng khác, không chặn việc đọc output emulator
+            ThreadPool.QueueUserWorkItem(_ => LogI("[gpu] " + (first ? "LỖI GPU ĐẦU TIÊN" : "Lỗi GPU tiếp (tổng " + n + " dòng)") + " sau " + up.ToString("0") + " phút chạy: " + t +
+                " · " + SysLog.GpuContext(true) + " · sự kiện Windows 10 phút trước: " + NonEmpty(SysLog.Recent(TimeSpan.FromMinutes(10)), "không có")));
+        }
+
+        static string NonEmpty(string s, string def) { return string.IsNullOrEmpty(s) ? def : s; }
+
+        void GpuExitReport(int code)
+        {
+            string[] tail; int n; DateTime f;
+            lock (gpuRing) { tail = gpuRing.Skip(Math.Max(0, gpuRing.Count - 8)).ToArray(); n = gpuErrN; f = gpuFirst; }
+            LogI("[gpu] Lúc thoát (mã " + code + ", -gpu " + RunGpu + ", chạy " + (DateTime.Now - StartedAt).TotalMinutes.ToString("0") + " phút): " +
+                 (n == 0 ? "không có dòng lỗi GPU" : n + " dòng lỗi GPU, đầu tiên lúc " + f.ToString("dd/MM HH:mm:ss")) + " · " + SysLog.GpuContext(true));
+            foreach (var l in tail) LogI("[gpu]   " + l);
+        }
+
         // Khởi động emulator; cold=true thì bỏ qua snapshot (khởi động nguội)
         public void Start(bool cold) { Start(cold, null); }
 
@@ -666,6 +711,9 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
             StreamWriter logW = null; // Giữ file mở suốt phiên thay vì mở/đóng mỗi dòng
             try { logW = new StreamWriter(logFile, true, new UTF8Encoding(false)) { AutoFlush = true }; } catch { } // Không mở được thì bỏ qua ghi file
             LogI("emulator " + a); // Ghi log dòng lệnh sẽ chạy
+            lock (gpuRing) { gpuRing.Clear(); gpuErrN = 0; gpuFirst = DateTime.MinValue; gpuCtxAt = DateTime.MinValue; }
+            string gpuMode = RunGpu;
+            ThreadPool.QueueUserWorkItem(_ => LogI("[gpu] Bắt đầu -gpu " + gpuMode + " · " + SysLog.GpuContext(true)));
             stopping = false; // Xoá cờ dừng chủ động
             // Chạy emulator.exe với tham số và biến môi trường, xử lý từng dòng output
             proc = Proc.Start(EmulatorExe, a.ToString(), Env(), line =>
@@ -676,6 +724,9 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
                 else if (line.Contains("Boot completed in")) bootDone = true; // Emulator tự báo Android boot xong (không cần hỏi adb)
                 else if (line.Contains("Failed to load snapshot")) snapFailed = true; // Nạp lỗi -> emulator chuyển sang cold boot (ADB bật lại)
                 else if (line.Contains("GPU cannot be used for hardware rendering")) gpuBad = true; // GPU thật không dùng được (BootWatch xử lý)
+                // Chạy trong phiên RDP đã ngắt / không có driver OpenGL: emulator in 2 dòng này rồi treo, không boot (chỉ thấy ở lần lỗi trong log)
+                else if (line.Contains("OpenGL Core Profile not supported") || line.Contains("Could not find wglGetExtensionsString")) gpuBad = true;
+                GpuTrace(line); // Ghi dấu GPU: thông tin card lúc khởi động, lỗi GPU kèm bối cảnh
                 string u = line.ToUpperInvariant(); // Chuyển chữ hoa để so khớp không phân biệt hoa thường
                 if (u.Contains("ERROR") || u.Contains("FATAL") || u.Contains("PANIC")) ShowEmuError(line); // Chỉ đẩy dòng lỗi lên log giao diện (có giới hạn)
             }, false);
@@ -824,6 +875,7 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
             IsBooted = false; // Không còn ở trạng thái đã boot
             LogI("Emulator thoát, mã " + code); // Ghi log mã thoát
             if (!stopping) try { LogI("[sys] Lúc thoát: " + SysLog.Snapshot()); } catch { } // Đóng ngoài ý muốn -> chụp trạng thái để tìm nguyên nhân
+            if (!stopping || gpuErrN > 0) try { GpuExitReport(code); } catch { } // Ghi chi tiết GPU trước khi thoát (để biết GPU gãy thế nào)
             if (gpuSwitching && !stopping) // App tự tắt để chuyển sang swangle: bật lại ngay, không tính là crash
             {
                 gpuSwitching = false;
@@ -835,11 +887,17 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
             if (ex0 != null) try { ex0(code, !stopping); } catch { }
             // mã 0 = người dùng tự đóng cửa sổ, không phải crash
             // Tự khởi động lại khi: không phải dừng chủ động, mã khác 0, bật AutoRestart và chưa quá 3 lần
-            if (!stopping && code != 0 && S.GetBool("AutoRestart", true) && autoRestarts < 3)
+            if (!stopping && code != 0 && S.GetBool("AutoRestartCrash", false) && autoRestarts < 3)
             {
                 autoRestarts++; // Tăng bộ đếm số lần tự khởi động lại
                 LogI("⟳ Emulator dừng bất thường, khởi động lại (cold boot) lần " + autoRestarts + "/3 ..."); // Ghi log
                 Thread.Sleep(3000); // Chờ 3 giây trước khi chạy lại
+                // Phiên RDP đã ngắt (không màn hình / GPU): -gpu host sẽ treo lúc boot -> dùng ngay swangle (vẽ bằng CPU)
+                if (gpuOverride == null && (RunGpu == "host" || RunGpu == "auto") && S.GetBool("GpuFallback", true) && SysLog.SessionDisconnected)
+                {
+                    gpuOverride = "swangle";
+                    LogI("⚠ Phiên RDP đang ngắt (không có GPU) -> bật lại bằng swangle (vẽ bằng CPU). Kết nối lại rồi bấm chạy bằng tay để dùng lại GPU.");
+                }
                 try { autoStart = true; Start(true); return; } catch (Exception ex) { autoStart = false; LogI("Khởi động lại lỗi: " + ex.Message); } // Chạy lại bằng cold boot (giữ GPU tạm nếu có), lỗi thì ghi log
             }
             ReleaseAdbIfIdle(); // Máy cuối cùng cần ADB vừa tắt -> tắt server riêng

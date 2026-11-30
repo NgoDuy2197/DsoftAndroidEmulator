@@ -73,7 +73,8 @@ namespace DsoftEmu
         Watchdog watch;  // Giám sát bất thường + gửi Discord
         TextBox tHook, tHookName, tRetry;  // Webhook Discord, tên máy hiện trong tin nhắn, lịch thử lại (phút)
         NumericUpDown nWatchSec, nShotMin, nScanSec, nFreeze;  // + đứng hình bao lâu thì báo
-        CheckBox kShotStats;  // Ảnh định kỳ kèm dòng tài nguyên  // Chu kỳ kiểm tra (giây), chu kỳ chụp ảnh (phút), chu kỳ quét gửi (giây)
+        CheckBox kShotStats;
+        TextBox tDaily;  // Giờ gửi tóm tắt hằng ngày  // Ảnh định kỳ kèm dòng tài nguyên  // Chu kỳ kiểm tra (giây), chu kỳ chụp ảnh (phút), chu kỳ quét gửi (giây)
         CheckBox kAlerts, kAlertShot;  // Gửi cảnh báo, kèm ảnh trong cảnh báo
         bool syncingMap;  // Đang đồng bộ ô tick map phím từ code (không hỏi bật ADB)
         // App được dùng ADB ngay lúc này: người dùng cho phép và ADB trong Android chưa bị tắt
@@ -131,6 +132,8 @@ namespace DsoftEmu
             int count = Math.Max(1, Math.Min(8, S.GetInt("Instances", 1)));  // Số máy đã tạo
             for (int i = 0; i < count; i++) AddMachine();  // Tạo bộ điều khiển cho từng máy
             mapper = new KeyMapper(touch);  // Tạo bộ map phím dùng dịch vụ chạm
+            Log.KeepDays = S.GetInt("LogKeepDays", 14);  // Log theo ngày: giữ N ngày
+            Task.Run(() => Log.Cleanup());
             mapper.ToggleMacro = ToggleMacro;  // Phím tắt macro trong keymap sẽ gọi ToggleMacro
             mapper.ToggleHud = () => UI(ToggleHud);  // Lệnh "hud <Phím>": ẩn/hiện tên phím trên giả lập
 
@@ -161,7 +164,7 @@ namespace DsoftEmu
                 logBox.AppendText(s + "\r\n");  // Thêm dòng log mới kèm xuống dòng
             });
             MacroRunner.Changed += () => UI(RefreshMacroList);  // Danh sách macro đang chạy thay đổi -> vẽ lại danh sách
-            timer.Tick += (s, e) => { FollowFocus(); ApplyEmuTopmost(false); SweepAdbServer(); PeriodicRestart(); RefreshRuntime(); };  // Mỗi nhịp: theo cửa sổ emulator đang focus, giữ trên cùng, cập nhật trạng thái
+            timer.Tick += (s, e) => { FollowFocus(); ApplyEmuTopmost(false); SweepAdbServer(); PeriodicRestart(); RefreshRuntime(); KeepAwake(); };  // Mỗi nhịp: theo cửa sổ emulator đang focus, giữ trên cùng, cập nhật trạng thái
             TopMost = S.GetBool("TopApp", false);  // App luôn trên cùng (nếu bật)
 
             DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };  // Kéo file vào: chấp nhận nếu dữ liệu là file
@@ -1054,10 +1057,18 @@ namespace DsoftEmu
 
         // Tự khởi động lại nhanh mỗi N giờ chạy liên tục (PeriodicRestartHours, 0 = tắt - mặc định).
         // Android mất mạng vài chục giây khi bật lại -> chỉ bật nếu game chịu được.
+        bool periodicDeferred;
         void PeriodicRestart()
         {
             int hours = S.GetInt("PeriodicRestartHours", 0);
             if (hours <= 0) return;
+            if (SysLog.SessionDisconnected)  // RDP đã ngắt: bật lại lúc này GPU không dùng được -> treo; để tới khi kết nối lại
+            {
+                if (!periodicDeferred && emus.Any(e => e.Running && e.IsBooted && (DateTime.Now - e.StartedAt).TotalHours >= hours))
+                { periodicDeferred = true; Log.I("⟳ Tới giờ khởi động lại định kỳ nhưng phiên RDP đang ngắt (không có GPU) -> hoãn tới khi kết nối lại."); }
+                return;
+            }
+            periodicDeferred = false;
             foreach (var e in emus.ToArray())
             {
                 if (!e.Running || !e.IsBooted || e.Busy || e.UiOp != 0) continue;
@@ -1311,7 +1322,7 @@ namespace DsoftEmu
             kQuick = Chk(opts, "Quick boot - lưu trạng thái khi tắt, mở lại nhanh", S.GetBool("QuickBoot", true));  // Quick boot
             kBootAnim = Chk(opts, "Hiện hoạt ảnh khởi động (để biết đang boot, không bị màn đen)", S.GetBool("BootAnim", true));  // Hiện hoạt ảnh boot
             kNoVulkan = Chk(opts, "Tắt Vulkan - ổn định hơn trên GPU Intel", S.GetBool("DisableVulkan", true));  // Tắt Vulkan
-            kRestart = Chk(opts, "Tự khởi động lại khi giả lập crash", S.GetBool("AutoRestart", true));  // Tự khởi động lại khi crash
+            kRestart = Chk(opts, "Tự khởi động lại khi giả lập crash", S.GetBool("AutoRestartCrash", false));  // Tự khởi động lại khi crash
             kPrio = Chk(opts, "Ưu tiên CPU cao cho giả lập", S.GetBool("HighPriority", true));  // Ưu tiên CPU cao
             kNoAudio = Chk(opts, "Tắt âm thanh - nhẹ hơn chút", S.GetBool("NoAudio", false));  // Tắt âm thanh
             kStats = Chk(opts, "Hiện tốc độ mạng / ping / FPS ở thanh bên (đọc qua adb mỗi 2 giây)", S.GetBool("ShowStats", true));  // Hiện số liệu
@@ -1355,6 +1366,15 @@ namespace DsoftEmu
             cRot.SelectedIndexChanged += (s, e) => { S.Set("ConsoleRotation", cRot.SelectedIndex); S.Save(); ReconnectInput(); };
             inRow.Controls.Add(cRot);
             opts.Controls.Add(inRow);
+            // Log theo ngày (logs\yyyy-MM-dd.txt): giữ N ngày + mở thư mục
+            var logRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
+            logRow.Controls.Add(new Label { AutoSize = true, Text = "Nhật ký lưu theo ngày (logs\\yyyy-MM-dd.txt), giữ (ngày, 0 = không xoá)", Margin = new Padding(3, 6, 6, 0) });
+            var nLog = Num(0, 365, S.GetInt("LogKeepDays", 14), 1);
+            nLog.ValueChanged += (s, e) => { S.Set("LogKeepDays", (int)nLog.Value); S.Save(); Log.KeepDays = (int)nLog.Value; };
+            logRow.Controls.Add(nLog);
+            Btn(logRow, "Mở thư mục log", (s, e) => { try { Process.Start("explorer.exe", "\"" + Log.Dir + "\""); } catch (Exception ex) { Log.I("Không mở được: " + ex.Message); } });
+            Btn(logRow, "Dọn log cũ ngay", (s, e) => Log.I("Đã xoá " + Log.Cleanup() + " file log cũ hơn " + Log.KeepDays + " ngày."));
+            opts.Controls.Add(logRow);
 
             var bar = Row();  // Thanh nút trên cùng
             // Nút Lưu cấu hình
@@ -1383,7 +1403,117 @@ namespace DsoftEmu
             // Ghép các thẻ thành trang cuộn
             return Stack(Card(null, bar), Card("Nơi lưu dữ liệu (image + máy ảo)", store), Card("Phần cứng máy ảo", grid),
                          Card("Hiển thị (độ phân giải)", BuildDisplay()), Card("Tuỳ chọn", opts),
-                         Card("Discord và giám sát (không cần ADB)", BuildDiscord()), Card("Sao lưu / khôi phục cấu hình", BuildBackup()));
+                         Card("Discord và giám sát (không cần ADB)", BuildDiscord()), Card("Treo máy khi khoá / tắt màn hình", BuildIdle()),
+                         Card("Sao lưu / khôi phục cấu hình", BuildBackup()));
+        }
+
+        // Giữ PC không ngủ khi có giả lập chạy (gọi mỗi nhịp timer; chỉ gọi Windows khi đổi)
+        void KeepAwake()
+        {
+            bool run = emus.Any(x => x.Running);
+            Power.Keep(run && S.GetBool("KeepAwake", true), run && S.GetBool("KeepDisplay", false));
+            IdleCpu(run);
+        }
+
+        // Giới hạn CPU giả lập khi treo: không chạm chuột/phím đủ N phút (kể cả khoá máy / RDP ngắt). Chạm lại -> gỡ ngay.
+        DateTime nextCap = DateTime.MinValue;
+        bool capOn;
+        void IdleCpu(bool run)
+        {
+            if (DateTime.Now < nextCap) return;
+            nextCap = DateTime.Now.AddSeconds(3);
+            int pct = S.GetInt("IdleCpuPct", 50), min = S.GetInt("IdleCpuMin", 10);
+            double idle = SysLog.IdleSeconds;
+            bool want = run && pct > 0 && pct < 100 && idle >= min * 60.0
+                        && !emus.Any(e => e.Running && !e.IsBooted);  // Đang boot -> để chạy hết sức
+            int n;
+            try { n = CpuCap.Update(want ? pct : 0, S.GetInt("Cores", 4)); } catch (Exception ex) { Log.I("Giới hạn CPU lỗi: " + ex.Message); return; }
+            bool on = want && n > 0;
+            if (on == capOn) return;
+            capOn = on;
+            Log.I(on ? "⏬ Treo máy: giới hạn CPU giả lập còn " + pct + "% (không chạm chuột/phím " + min + " phút)."
+                     : "⏫ Bỏ giới hạn CPU giả lập" + (run ? " (có thao tác / đổi cài đặt)." : "."));
+        }
+
+        // Thẻ treo máy: giữ thức, báo sự kiện nguồn/RDP, kiểm tra + sửa cấu hình nguồn/card mạng, ngắt RDP giữ phiên
+        Control BuildIdle()
+        {
+            var box = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
+            var kAwake = Chk(box, "Giữ PC không ngủ khi có giả lập chạy (vẫn khoá máy Win+L / tắt màn hình bình thường)", S.GetBool("KeepAwake", true));
+            kAwake.CheckedChanged += (s, e) => { S.Set("KeepAwake", kAwake.Checked); S.Save(); KeepAwake(); };
+            var kDisp = Chk(box, "Giữ màn hình luôn sáng khi có giả lập chạy (máy Modern Standby / hay lỗi GPU khi màn hình tắt)", S.GetBool("KeepDisplay", false));
+            kDisp.CheckedChanged += (s, e) => { S.Set("KeepDisplay", kDisp.Checked); S.Save(); KeepAwake(); };
+            var kPw = Chk(box, "Báo Discord khi PC sắp ngủ / thức dậy, phiên RDP bị ngắt, Windows sắp tắt (cảnh báo mất mạng kèm sự kiện 10 phút trước)", S.GetBool("PowerAlerts", true));
+            kPw.CheckedChanged += (s, e) => { S.Set("PowerAlerts", kPw.Checked); S.Save(); };
+            var bar = Row();
+            Button bChk = null;
+            bChk = Btn(bar, "Kiểm tra nguồn && mạng", (s, e) => CheckPower(bChk), CBlue);
+            Btn(bar, "Ngắt RDP giữ phiên (Admin)", (s, e) => RdpKeep());
+            var cap = Row();
+            cap.Controls.Add(new Label { AutoSize = true, Text = "Giới hạn CPU giả lập khi treo còn (% sức nhân ảo, 0 = tắt)", Margin = new Padding(0, 7, 6, 0) });
+            var nPct = Num(0, 95, S.GetInt("IdleCpuPct", 50), 5);
+            cap.Controls.Add(nPct);
+            cap.Controls.Add(new Label { AutoSize = true, Text = "sau khi không chạm chuột/phím (phút)", Margin = new Padding(12, 7, 6, 0) });
+            var nMin = Num(1, 720, S.GetInt("IdleCpuMin", 10), 5);
+            cap.Controls.Add(nMin);
+            nPct.ValueChanged += (s, e) => { S.Set("IdleCpuPct", (int)nPct.Value); S.Save(); nextCap = DateTime.MinValue; };
+            nMin.ValueChanged += (s, e) => { S.Set("IdleCpuMin", (int)nMin.Value); S.Save(); nextCap = DateTime.MinValue; };
+            box.Controls.Add(cap);
+            box.Controls.Add(bar);
+            box.Controls.Add(new Label
+            {
+                AutoSize = true, ForeColor = CMuted, Margin = new Padding(0, 6, 0, 0),
+                Text = "Giới hạn CPU: áp/gỡ ngay không cần khởi động lại; chạm chuột/phím là gỡ. Không phải khoá FPS chính xác - game nặng có thể giật / lag hơn khi treo.\r\n" +
+                       "Khoá máy: dùng Win+L (KHÔNG bấm nút nguồn / gập laptop). Tắt màn hình: tắt nút trên màn hình hoặc để Windows tự tắt.\r\n" +
+                       "RDP: đừng đóng cửa sổ RDP - bấm \"Ngắt RDP giữ phiên\" để phiên chuyển về màn hình thật, giả lập giữ GPU (màn hình thật sẽ hiện desktop, nên khoá máy tại chỗ nếu cần).\r\n" +
+                       "\"Kiểm tra\" xem: ngủ / ngủ đông / gập máy / Modern Standby / tiết kiệm điện card mạng + Wi-Fi - thứ hay làm rớt mạng khi treo qua đêm."
+            });
+            return box;
+        }
+
+        // Kiểm tra cấu hình nguồn + card mạng (nền), in kết quả, hỏi sửa bằng Admin
+        void CheckPower(Button b)
+        {
+            b.Enabled = false;
+            Task.Run(() =>
+            {
+                var ok = new List<string>(); var issues = new List<Power.Issue>();
+                try { Power.Check(ok, issues); } catch (Exception ex) { Log.I("Kiểm tra nguồn lỗi: " + ex.Message); }
+                UI(() =>
+                {
+                    b.Enabled = true;
+                    Log.I("=== Kiểm tra treo máy: " + ok.Count + " mục ổn, " + issues.Count + " cần chú ý ===");
+                    foreach (var o in ok) Log.I("  ✔ " + o);
+                    foreach (var i in issues) Log.I("  ⚠ " + i.Text + (i.Fix != null ? " [sửa được]" : ""));
+                    var fix = issues.Where(i => i.Fix != null).ToList();
+                    if (fix.Count == 0)
+                    {
+                        MessageBox.Show(this, issues.Count == 0 ? "Mọi mục đều ổn cho treo máy qua đêm." : "Có " + issues.Count + " mục cần chú ý (xem nhật ký), không tự sửa được - làm theo hướng dẫn trong nhật ký.", "Kiểm tra treo máy");
+                        return;
+                    }
+                    if (MessageBox.Show(this, "Sửa " + fix.Count + " mục bằng quyền Admin (chỉ đổi khi CẮM SẠC, chạy pin giữ nguyên)?\r\n\r\n" +
+                            string.Join("\r\n", fix.Select(i => "• " + i.Text)), "Sửa cấu hình treo máy", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    Task.Run(() =>
+                    {
+                        string err = Power.FixAdmin(fix.Select(i => i.Fix));
+                        Log.I(err == null ? "✔ Đã sửa cấu hình nguồn / card mạng. Bấm Kiểm tra lần nữa để xác nhận." : "✖ Sửa lỗi: " + err);
+                    });
+                });
+            });
+        }
+
+        // Ngắt RDP mà giữ phiên chạy (tscon -> console)
+        void RdpKeep()
+        {
+            if (!SystemInformation.TerminalServerSession) { MessageBox.Show(this, "Đang ngồi tại máy, không phải phiên RDP - không cần.", "Ngắt RDP giữ phiên"); return; }
+            if (MessageBox.Show(this, "Chuyển phiên này về màn hình thật của PC rồi ngắt RDP?\r\n\r\n" +
+                    "• Giả lập + macro tiếp tục chạy, giữ GPU (khác với đóng cửa sổ RDP).\r\n" +
+                    "• Màn hình thật của PC sẽ hiện desktop KHÔNG khoá - khoá tại chỗ (Win+L) nếu có người khác dùng.\r\n" +
+                    "• Độ phân giải có thể đổi theo màn hình thật; cửa sổ giả lập có thể bị dời chỗ.\r\n" +
+                    "• Cần quyền Admin. Muốn vào lại thì cứ kết nối RDP như bình thường.", "Ngắt RDP giữ phiên",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Log.I("Ngắt RDP giữ phiên: chuyển phiên " + Process.GetCurrentProcess().SessionId + " về màn hình thật...");
+            Task.Run(() => { string err = Power.RdpToConsole(); if (err != null) Log.I("✖ Ngắt RDP giữ phiên lỗi: " + err); });
         }
 
         // Thẻ sao lưu/khôi phục: settings.ini + keymaps + macros trong 1 file zip
@@ -1527,6 +1657,7 @@ namespace DsoftEmu
             nShotMin = (NumericUpDown)row("Chụp ảnh mỗi (phút)", "0 = tắt", Num(0, 1440, S.GetInt("ShotMin", 30), 5));
             nScanSec = (NumericUpDown)row("Quét gửi mỗi (giây)", "Ảnh chờ trong RAM, luồng nền gửi theo chu kỳ này", Num(2, 300, S.GetInt("SendScanSec", 10), 1));
             tRetry = (TextBox)row("Thử lại sau (phút)", "Lỗi thì thử lại lần lượt, hết thì bỏ tin", new TextBox { Width = 120, Text = S.Get("RetryMins", "1,3,5") });
+            tDaily = (TextBox)row("Tóm tắt hằng ngày lúc", "HH:mm, để trống = tắt. Giờ chạy, số lần crash / treo / đứng hình / mất mạng, macro", new TextBox { Width = 80, Text = S.Get("DailyAt", "22:00") });
             nFreeze = (NumericUpDown)row("Báo đứng hình sau (phút)", "So ảnh chụp mỗi ≥ 60 giây, màn hình không đổi đủ lâu thì báo kèm ảnh. 0 = tắt", Num(0, 720, S.GetInt("FreezeMin", 10), 5));
 
             var opts = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true };
@@ -1540,6 +1671,12 @@ namespace DsoftEmu
                 if (!SaveDiscordUi()) return;
                 Log.I(watch.Enabled ? "Đã lưu Discord. Giám sát đang bật." : "Đã lưu. Chưa khai webhook nên giám sát/Discord đang tắt.");
             }, CBlue);
+            Btn(bar, "Gửi tóm tắt ngay", (s, e) =>
+            {
+                if (!SaveDiscordUi()) return;
+                if (!watch.Enabled) { Log.I("Chưa khai webhook."); return; }
+                Task.Run(() => { watch.SendSummaryNow(); Log.I("Đã đưa tin tóm tắt vào hàng đợi gửi Discord."); });
+            });
             Button bTest = null;
             bTest = Btn(bar, "Gửi thử", (s, e) =>
             {
@@ -1589,6 +1726,14 @@ namespace DsoftEmu
             S.Set("WatchAlertShot", kAlertShot.Checked);
             S.Set("ShotStats", kShotStats.Checked);
             S.Set("FreezeMin", (int)nFreeze.Value);
+            TimeSpan dt;
+            string da = tDaily.Text.Trim();
+            if (da.Length > 0 && !(TimeSpan.TryParse(da, out dt) && dt < TimeSpan.FromDays(1)))
+            {
+                MessageBox.Show(this, "Giờ tóm tắt không hợp lệ, cần dạng HH:mm (vd 22:00) hoặc để trống.", "Discord", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            S.Set("DailyAt", da);
             S.Save();
             return true;
         }
@@ -1699,7 +1844,7 @@ namespace DsoftEmu
             S.Set("BootAnim", kBootAnim.Checked);  // Hoạt ảnh boot
             S.Set("NoAudio", kNoAudio.Checked);  // Tắt âm thanh
             S.Set("DisableVulkan", kNoVulkan.Checked);  // Tắt Vulkan
-            S.Set("AutoRestart", kRestart.Checked);  // Tự khởi động lại
+            S.Set("AutoRestartCrash", kRestart.Checked);  // Tự khởi động lại
             S.Set("HighPriority", kPrio.Checked);  // Ưu tiên CPU cao
             S.Save();  // Ghi file
         }
@@ -2126,6 +2271,7 @@ namespace DsoftEmu
             timer.Stop();  // Dừng timer
             ScreenFilter.Off(-1);  // Gỡ mọi lớp phủ
             KeyHud.Off(-1);  // Gỡ lớp tên phím
+            try { CpuCap.Release(); } catch { }  // Gỡ giới hạn CPU giả lập (không để qemu bị bóp sau khi app tắt)
             StopRecord(false);  // Đang ghi macro thì gỡ hook chuột
             watch.Stop();  // Dừng giám sát
             MacroRunner.StopAll();  // Dừng tất cả macro
