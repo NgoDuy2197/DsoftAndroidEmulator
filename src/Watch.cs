@@ -130,6 +130,9 @@ namespace DsoftEmu // Không gian tên chung của app
             public Probe Console = new Probe(), DroidNet = new Probe(); public bool Crashed, BootSlowSent;
             // Phát hiện đứng hình: dấu vân ảnh lúc bắt đầu đứng yên, từ lúc nào, đã báo chưa, lần chụp tới
             public byte[] Fp; public DateTime SameSince, NextFreeze; public bool Frozen;
+            // Thống kê ping trong Android theo giờ (để thấy rớt gói lẻ tẻ) + các lần ping lỗi gần đây (kèm vào chẩn đoán đứng hình)
+            public int NetOk, NetFail; public double NetMsSum, NetMsMax; public DateTime NetHourAt = DateTime.Now;
+            public readonly List<DateTime> NetFails = new List<DateTime>();
         }
         readonly Dictionary<EmulatorController, Inst> inst = new Dictionary<EmulatorController, Inst>();
         DateTime nextCheck, nextShot = DateTime.MaxValue;
@@ -381,12 +384,87 @@ namespace DsoftEmu // Không gian tên chung của app
             var adb = e.NewAdb();
             string st = adb.State();
             if (st != "device") return; // adb chưa kết nối / offline: không biết Android có mạng hay không -> không tính là mất mạng
-            string r = adb.Shell("\"ping -c1 -W2 " + PingHost + " >/dev/null && echo NET_OK || echo NET_FAIL\"", 8000) ?? "";
-            if (!r.Contains("NET_OK") && !r.Contains("NET_FAIL")) return; // Lệnh adb hỏng giữa chừng (không phải kết quả ping) -> bỏ qua lượt này
-            if (!r.Contains("NET_OK") && !s.DroidNet.Down) Log.I("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
-            Track(s.DroidNet, !r.Contains("NET_OK"), 2, 1,
+            string r = adb.Shell("\"ping -c1 -W2 " + PingHost + " | grep -o 'time=[0-9.]*' || echo NET_FAIL\"", 8000) ?? "";
+            bool ok = r.Contains("time=");
+            if (!ok && !r.Contains("NET_FAIL")) return; // Lệnh adb hỏng giữa chừng (không phải kết quả ping) -> bỏ qua lượt này
+            NetStat(e, s, ok, r);
+            if (!ok && !s.DroidNet.Down) Log.I("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
+            Track(s.DroidNet, !ok, 2, 1,
                 () => { day.DroidNet++; Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng." + Ctx(), e, false); },
                 d => Alert("🟢", Who(e) + "Android có mạng lại · mất " + Dur(d), null, false));
+        }
+
+        // Cộng thống kê ping Android; mỗi giờ ghi 1 dòng [net] (số lần, rớt, ping trung bình / cao nhất)
+        void NetStat(EmulatorController e, Inst s, bool ok, string r)
+        {
+            var now = DateTime.Now;
+            if (ok)
+            {
+                double ms; var m = System.Text.RegularExpressions.Regex.Match(r, @"time=([0-9.]+)");
+                if (m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out ms))
+                { s.NetOk++; s.NetMsSum += ms; if (ms > s.NetMsMax) s.NetMsMax = ms; }
+            }
+            else
+            {
+                s.NetFail++;
+                lock (s.NetFails) { s.NetFails.Add(now); s.NetFails.RemoveAll(t => (now - t).TotalHours > 2); }
+            }
+            if ((now - s.NetHourAt).TotalMinutes < 60) return;
+            int n = s.NetOk + s.NetFail;
+            if (n > 0)
+                Log.I("[net] " + e.Label + " Android 1 giờ qua: " + n + " lần ping " + PingHost + ", rớt " + s.NetFail +
+                      (s.NetOk > 0 ? ", trung bình " + (s.NetMsSum / s.NetOk).ToString("0") + " ms, cao nhất " + s.NetMsMax.ToString("0") + " ms" : "") +
+                      " · PC: " + (pcNet.Down ? "MẤT MẠNG" : "có mạng"));
+            s.NetOk = s.NetFail = 0; s.NetMsSum = s.NetMsMax = 0; s.NetHourAt = now;
+        }
+
+        /// <summary>Chẩn đoán lúc đứng hình: app nào đang mở (game còn chạy hay văng ra), kết nối TCP của game,
+        /// ping / DNS trong Android, ping rớt gần đây. Để phân biệt game mất kết nối máy chủ với giả lập / mạng hỏng.</summary>
+        string FreezeDiag(EmulatorController e, Inst s, DateTime since)
+        {
+            var sb = new StringBuilder();
+            sb.Append("PC: ").Append(pcNet.Down ? "MẤT MẠNG" : "có mạng").Append(pcSlow.Down ? " (chậm)" : "");
+            int fails; lock (s.NetFails) fails = s.NetFails.Count(t => t >= since.AddMinutes(-10));
+            sb.Append(" · ping Android rớt ").Append(fails).Append(" lần từ 10 phút trước lúc đứng hình");
+            if (!adbReady(e)) return sb.Append(" · ADB tắt: không xem được trong Android").ToString();
+            var adb = e.NewAdb();
+            if (adb.State() != "device") return sb.Append(" · adb không kết nối").ToString();
+            // 1 lệnh shell, không dùng dấu nháy kép (bọc ngoài). APP = activity đang hiện; TCP = trạng thái socket của uid app đó
+            string sh = "P=$(dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity' | grep -oE '[A-Za-z0-9_.]+/' | head -1 | tr -d /); " +
+                        "U=$(cmd package list packages -U $P 2>/dev/null | grep -oE 'uid:[0-9]+' | head -1 | cut -d: -f2); " +
+                        "echo APP=$P UID=$U; " +
+                        "echo TCP=$(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v u=$U '$8==u{print $4}' | sort | uniq -c | tr -s ' ' | tr '\\n' ','); " +
+                        "echo PING=$(ping -c3 -W2 " + PingHost + " 2>&1 | grep -E 'packet loss|rtt' | tr '\\n' ' '); " +
+                        "ping -c1 -W2 google.com >/dev/null 2>&1 && echo DNS=OK || echo DNS=FAIL";
+            string r = adb.Shell("\"" + sh + "\"", 20000) ?? "";
+            string app = Field(r, "APP="), tcp = Field(r, "TCP="), ping = Field(r, "PING="), dns = Field(r, "DNS=");
+            sb.Append(" · app đang mở: ").Append(app.Length == 0 ? "?" : app);
+            sb.Append(" · TCP của app: ").Append(TcpStates(tcp));
+            sb.Append(" · ping: ").Append(ping.Length == 0 ? "?" : ping.Trim());
+            sb.Append(" · DNS: ").Append(dns.Length == 0 ? "?" : dns);
+            return sb.ToString();
+        }
+
+        static string Field(string r, string key)
+        {
+            foreach (var l in r.Replace("\r", "").Split('\n'))
+                if (l.StartsWith(key)) return l.Substring(key.Length).Trim();
+            return "";
+        }
+
+        // "3 01,1 06," -> "3 đang kết nối, 1 TIME_WAIT"
+        static string TcpStates(string raw)
+        {
+            if (raw.Length == 0 || raw.Trim(',', ' ').Length == 0) return "KHÔNG có kết nối nào";
+            var names = new Dictionary<string, string> { { "01", "đang kết nối (ESTABLISHED)" }, { "02", "đang mở (SYN_SENT)" }, { "06", "TIME_WAIT" }, { "08", "server đã đóng (CLOSE_WAIT)" }, { "0A", "LISTEN" }, { "04", "FIN_WAIT1" }, { "05", "FIN_WAIT2" }, { "07", "CLOSE" }, { "09", "LAST_ACK" }, { "0B", "CLOSING" } };
+            var l = new List<string>();
+            foreach (var part in raw.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var p = part.Trim().Split(' ');
+                if (p.Length < 2) continue;
+                string n; l.Add(p[0] + " " + (names.TryGetValue(p[1].ToUpperInvariant(), out n) ? n : p[1]));
+            }
+            return l.Count == 0 ? raw : string.Join(", ", l);
         }
 
         // Đứng hình: chụp mỗi >= 60 giây, so với ảnh lúc bắt đầu đứng yên; không đổi đủ FreezeMin phút -> báo kèm ảnh
@@ -407,14 +485,21 @@ namespace DsoftEmu // Không gian tên chung của app
                 if (!s.Frozen && still.TotalMinutes >= fm)
                 {
                     s.Frozen = true; day.Freeze++;
-                    var m = new Msg { At = now, Icon = "🟠", Text = Who(e) + "Màn hình đứng yên " + Dur(still) + " (game treo / mất kết nối / bị văng?)" + Ctx() };
+                    string diag; try { diag = FreezeDiag(e, s, s.SameSince); } catch (Exception ex) { diag = "chẩn đoán lỗi: " + ex.Message; }
+                    Log.I("[freeze] " + e.Label + " đứng yên từ " + s.SameSince.ToString("HH:mm:ss") + " · " + diag);
+                    var m = new Msg { At = now, Icon = "🟠", Text = Who(e) + "Màn hình đứng yên " + Dur(still) + " (game treo / mất kết nối / bị văng?)\n🔎 " + diag + Ctx() };
                     Log.I("Giám sát: " + m.Text);
                     if (AlertShot && png != null) m.Shots.Add(new Shot { Label = e.Label, Png = png });
                     Enqueue(m, false);
                 }
                 return;
             }
-            if (s.Frozen) Alert("🟢", Who(e) + "Màn hình chạy lại · đứng yên " + Dur(now - s.SameSince), null, false);
+            if (s.Frozen)
+            {
+                double idle = SysLog.IdleSeconds; // Chạy lại do người bấm (vd nút Kết nối lại) hay tự chạy lại (game tự kết nối lại)
+                Log.I("[freeze] " + e.Label + " chạy lại · " + (idle >= 0 && idle < 120 ? "có người thao tác " + (int)idle + "s trước" : "TỰ chạy lại (không ai chạm)"));
+                Alert("🟢", Who(e) + "Màn hình chạy lại · đứng yên " + Dur(now - s.SameSince), null, false);
+            }
             s.Frozen = false; s.Fp = fp; s.SameSince = now;
         }
 
