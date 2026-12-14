@@ -48,6 +48,34 @@ namespace DsoftEmu // Không gian tên chung của app
             return n;
         }
 
+        // ---------- Log chẩn đoán định kỳ (nhịp sống, thống kê mạng, giới hạn CPU...) ----------
+        // File riêng logs\diag.log, KHÔNG hiện trên giao diện, không vào log ngày. Vượt 2 MB thì đổi tên thành diag.old.log
+        // (bản cũ hơn bị xoá) -> tổng tối đa ~4 MB, chỉ giữ khoảng gần đây.
+        const long DiagMax = 2 * 1024 * 1024;
+        static readonly object dlk = new object();
+
+        /// <summary>Ghi 1 dòng vào log chẩn đoán xoay vòng (diag.log + diag.old.log).</summary>
+        public static void D(string msg)
+        {
+            if (dir == null) return;
+            lock (dlk)
+            {
+                try
+                {
+                    string f = Path.Combine(dir, "diag.log");
+                    var fi = new FileInfo(f);
+                    if (fi.Exists && fi.Length > DiagMax)
+                    {
+                        string old = Path.Combine(dir, "diag.old.log");
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(f, old);
+                    }
+                    File.AppendAllText(f, DateTime.Now.ToString("dd/MM HH:mm:ss") + "  " + msg + Environment.NewLine);
+                }
+                catch { }
+            }
+        }
+
         /// <summary>Ghi một dòng log kèm giờ và phát sự kiện Line.</summary>
         public static void I(string msg)
         {

@@ -1,6 +1,7 @@
 using System;  // IntPtr, Func, Math
 using System.Collections.Generic;  // Dictionary
 using System.Drawing;  // Color
+using System.Linq;  // Any
 using System.Runtime.InteropServices;  // DllImport, StructLayout
 using System.Windows.Forms;  // Form, Timer
 
@@ -24,6 +25,16 @@ namespace DsoftEmu
         IntPtr mag;  // Cửa sổ Magnifier con
 
         public static bool IsOn(int port) { return on.ContainsKey(port); }
+
+        /// <summary>Số lớp phủ đang bật + loại (cho dòng trạng thái app).</summary>
+        public static string Summary
+        {
+            get
+            {
+                try { var l = new List<ScreenFilter>(on.Values); return l.Count == 0 ? "tắt" : l.Count + " (" + (l.Any(f => f.gray) ? "đen trắng / Magnifier" : "chỉ làm tối") + ")"; }
+                catch { return "?"; }
+            }
+        }
 
         /// <summary>h có phải cửa sổ lớp phủ tối của app không (để lớp tên phím nằm trên nó, không giành chỗ).</summary>
         public static bool IsFilterWindow(IntPtr h)
@@ -74,7 +85,9 @@ namespace DsoftEmu
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.Black;
             Bounds = new Rectangle(-32000, -32000, 1, 1);  // Chưa hiện ra cho tới khi bám được cửa sổ giả lập
-            tick.Interval = gray ? 33 : 50;  // Đen trắng cần vẽ lại liên tục (~30 hình/giây); làm tối chỉ cần bám vị trí/thứ tự nhanh
+            // Đen trắng: vẽ lại 20 hình/giây (5 hình/giây khi không ai chạm chuột/phím 2 phút); làm tối: chỉ bám vị trí 4 lần/giây.
+            // Vị trí / thứ tự cửa sổ chỉ kiểm 4 lần/giây; tìm lại cửa sổ giả lập 2 giây/lần. Khoá máy / tắt màn hình / chuyển phiên: ngừng hẳn.
+            tick.Interval = gray ? 50 : 250;
             tick.Tick += (s, e) => { IntPtr old = PerMonitor(); try { Follow(); } finally { Restore(old); } };
         }
 
@@ -119,15 +132,40 @@ namespace DsoftEmu
         }
 
         // Bám theo cửa sổ giả lập: cùng vị trí/kích thước, ẩn khi thu nhỏ/không thấy, vẽ lại khi đen trắng
+        IntPtr emuWnd; DateTime emuWndAt = DateTime.MinValue, posAt = DateTime.MinValue; RECT lastR; bool shown; int frame;
+
         void Follow()
         {
-            IntPtr h = target();
-            RECT r;
-            if (h == IntPtr.Zero || IsIconic(h) || !VisibleRect(h, out r) || r.R - r.L < 10)
+            if (SysLog.OverlayPause) return;  // Không ai nhìn / Windows đang đổi phiên: không gọi gì
+            var now = DateTime.Now;
+            bool posDue = (now - posAt).TotalMilliseconds >= 240;
+            if (posDue)
             {
-                if (Visible) SetWindowPos(Handle, IntPtr.Zero, -32000, -32000, 1, 1, 0x10 | 0x4);  // Giấu đi, giữ nguyên trạng thái bật
+                posAt = now;
+                if (emuWnd == IntPtr.Zero || !IsWindow(emuWnd) || (now - emuWndAt).TotalSeconds >= 2) { emuWnd = target(); emuWndAt = now; }  // Tìm cửa sổ (duyệt cửa sổ) thưa thôi
+                IntPtr h0 = emuWnd;
+                RECT r0 = new RECT();
+                shown =!(h0 == IntPtr.Zero || IsIconic(h0) || !VisibleRect(h0, out r0) || r0.R - r0.L < 10);
+                if (!shown)
+                {
+                    if (Visible) SetWindowPos(Handle, IntPtr.Zero, -32000, -32000, 1, 1, 0x10 | 0x4);  // Giấu đi, giữ nguyên trạng thái bật
+                    return;
+                }
+                lastR = r0;
+            }
+            if (!shown) return;
+            if (!posDue)  // Giữa 2 lần kiểm vị trí: chỉ vẽ lại Magnifier (đen trắng)
+            {
+                if (mag == IntPtr.Zero) return;
+                frame++;
+                double idle = SysLog.IdleSeconds;
+                if (idle > 120 && frame % 4 != 0) return;  // Không ai thao tác: 5 hình/giây
+                MagSetWindowSource(mag, lastR);
+                InvalidateRect(mag, IntPtr.Zero, false);
                 return;
             }
+            IntPtr h = emuWnd;
+            RECT r = lastR;
             KeepAbove(h);
             int w = r.R - r.L, hh = r.B - r.T;
             // So với vị trí THẬT của lớp phủ (đọc lại từ Windows, không dùng Left/Top WinForms lưu sẵn) -> lệch vì lý do gì cũng tự đo lại
@@ -180,6 +218,7 @@ namespace DsoftEmu
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
         [StructLayout(LayoutKind.Sequential)] struct MAGCOLOREFFECT { [MarshalAs(UnmanagedType.ByValArray, SizeConst = 25)] public float[] t; }
 
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
         [DllImport("Magnification.dll")] static extern bool MagInitialize();
         [DllImport("Magnification.dll")] static extern bool MagUninitialize();
         [DllImport("Magnification.dll")] static extern bool MagSetWindowSource(IntPtr h, RECT r);

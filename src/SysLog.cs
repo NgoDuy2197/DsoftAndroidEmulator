@@ -26,6 +26,57 @@ namespace DsoftEmu
         static readonly List<KeyValuePair<DateTime, string>> recent = new List<KeyValuePair<DateTime, string>>(); // 40 sự kiện gần nhất
         static readonly Guid ConsoleDisplayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); // GUID_CONSOLE_DISPLAY_STATE
         public static DateTime SuspendAt = DateTime.MinValue; // Lúc PC bắt đầu ngủ
+        /// <summary>Lần gần nhất phiên / màn hình đổi (RDP vào-ra, chuyển về màn hình thật, khoá, đổi độ phân giải).</summary>
+        static long lastSessTicks;
+        public static DateTime LastSessionChange
+        {
+            get { return new DateTime(System.Threading.Interlocked.Read(ref lastSessTicks)); }
+            set { System.Threading.Interlocked.Exchange(ref lastSessTicks, value.Ticks); }
+        }
+
+        /// <summary>Lỗi ứng dụng trong Event Log Application (Application Error 1000 / .NET Runtime 1026 / WER 1001) của tiến trình exeName
+        /// trong khoảng [from, to]: module gây lỗi, mã lỗi, đoạn đầu stack .NET. Rỗng nếu không có.</summary>
+        public static List<string> AppFaults(string exeName, DateTime from, DateTime to)
+        {
+            var res = new List<string>();
+            try
+            {
+                long msAgo = Math.Max(60000, (long)(DateTime.Now - from).TotalMilliseconds + 60000);
+                var q = new System.Diagnostics.Eventing.Reader.EventLogQuery("Application", System.Diagnostics.Eventing.Reader.PathType.LogName,
+                    "*[System[(EventID=1000 or EventID=1026 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= " + msAgo + "]]]");
+                using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(q))
+                    for (var ev = r.ReadEvent(); ev != null; ev = r.ReadEvent())
+                        using (ev)
+                        {
+                            var t = ev.TimeCreated ?? DateTime.MinValue;
+                            if (t < from || t > to) continue;
+                            string msg; try { msg = ev.FormatDescription() ?? ""; } catch { msg = ""; }
+                            if (msg.IndexOf(exeName, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            res.Add(t.ToString("dd/MM HH:mm:ss") + " " + ev.ProviderName + " #" + ev.Id + ": " + FaultSummary(msg));
+                        }
+            }
+            catch (Exception ex) { res.Add("không đọc được Event Log: " + ex.Message); }
+            return res;
+        }
+
+        // Rút gọn nội dung sự kiện lỗi: module gây lỗi + phiên bản + mã lỗi + offset, hoặc loại exception .NET + vài dòng stack đầu
+        static string FaultSummary(string msg)
+        {
+            string one = msg.Replace("\r", "");
+            var keep = new List<string>();
+            foreach (var raw in one.Split('\n'))
+            {
+                string l = raw.Trim();
+                if (l.Length == 0) continue;
+                if (l.StartsWith("Faulting module name") || l.StartsWith("Exception code") || l.StartsWith("Fault offset") || l.StartsWith("Faulting module path") ||
+                    l.StartsWith("Exception Info") || l.StartsWith("Description") || l.StartsWith("Problem signature") || l.StartsWith("Event Name") ||
+                    l.StartsWith("Tên mô-đun") || l.StartsWith("Mã ngoại lệ") || l.StartsWith("   at ") || l.StartsWith("at ") || l.StartsWith("System."))
+                    keep.Add(l);
+                if (keep.Count >= 8) break;
+            }
+            string s = keep.Count > 0 ? string.Join(" | ", keep) : one.Replace("\n", " ");
+            return s.Length > 600 ? s.Substring(0, 600) + "..." : s;
+        }
 
         public static void Init()
         {
@@ -45,7 +96,7 @@ namespace DsoftEmu
                 else Note(Other, "Nguồn: đổi chế độ pin/sạc (" + (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online ? "đang cắm sạc" : "đang dùng PIN") + ")");
             };
             SystemEvents.SessionEnding += (s, e) => Note(Ending, "Windows sắp " + (e.Reason == SessionEndReasons.Logoff ? "ĐĂNG XUẤT" : "TẮT/KHỞI ĐỘNG LẠI"));
-            SystemEvents.DisplaySettingsChanged += (s, e) => Note(Other, "Đổi màn hình/độ phân giải: " + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width + "x" + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height);
+            SystemEvents.DisplaySettingsChanged += (s, e) => Note(Other, "Đổi màn hình/độ phân giải: " + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width + "x" + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height + " · " + ScreensText());
             Log.I("[sys] Phiên Windows: " + (SystemInformation.TerminalServerSession ? "ĐIỀU KHIỂN TỪ XA (RDP)" : "tại máy") + ", session " + Process.GetCurrentProcess().SessionId);
             WatchGpuEvents();
         }
@@ -95,6 +146,61 @@ namespace DsoftEmu
             });
         }
 
+        public static bool Locked { get { return locked; } }
+        /// <summary>Lúc app chạy tscon (nút Ngắt RDP giữ phiên) / lúc phiên được nối vào màn hình thật gần nhất.</summary>
+        public static DateTime TsconAt = DateTime.MinValue, ConsoleConnectAt = DateTime.MinValue;
+
+        static DateTime pauseAt = DateTime.MinValue; static bool pauseCached;
+        /// <summary>Lớp phủ / lớp tên phím nên NGỪNG gọi API cửa sổ / Magnifier: máy đang khoá, màn hình tắt, phiên RDP đang ngắt,
+        /// hoặc vừa chuyển phiên / đổi độ phân giải (8 giây). Không ai nhìn thấy -> không cần vẽ; tránh gọi API native đúng lúc Windows đổi desktop.
+        /// Tính lại tối đa 1 lần/giây.</summary>
+        public static bool OverlayPause
+        {
+            get
+            {
+                var now = DateTime.Now;
+                if ((now - pauseAt).TotalMilliseconds < 1000) return pauseCached;
+                pauseAt = now;
+                pauseCached = locked || lastDisplay == 0 || (now - LastSessionChange).TotalSeconds < 8 || SessionDisconnected;
+                return pauseCached;
+            }
+        }
+
+        /// <summary>Danh sách màn hình + công cụ remote đang chạy (Chrome Remote Desktop / Parsec / RDP).</summary>
+        public static string ScreensText()
+        {
+            var sb = new StringBuilder();
+            try
+            {
+                var all = System.Windows.Forms.Screen.AllScreens;
+                sb.Append(all.Length + " màn hình: ");
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    sb.Append(all[i].DeviceName.Replace(@"\\.\", "") + " " + all[i].Bounds.Width + "x" + all[i].Bounds.Height + (all[i].Primary ? "*" : ""));
+                }
+            }
+            catch { sb.Append("? màn hình"); }
+            var tools = new List<string>();
+            try
+            {
+                if (Running("remoting_desktop")) tools.Add("Chrome Remote Desktop ĐANG KẾT NỐI");
+                else if (Running("remoting_host")) tools.Add("CRD chờ");
+                if (Running("parsecd")) tools.Add("Parsec");
+                if (SystemInformation.TerminalServerSession) tools.Add("RDP");
+            }
+            catch { }
+            sb.Append(" · remote: " + (tools.Count > 0 ? string.Join(", ", tools.ToArray()) : "không"));
+            return sb.ToString();
+        }
+
+        static bool Running(string name)
+        {
+            var ps = Process.GetProcessesByName(name);
+            foreach (var p in ps) p.Dispose();
+            return ps.Length > 0;
+        }
+
         /// <summary>Trạng thái màn hình gần nhất: BẬT / TẮT / MỜ / ?</summary>
         public static string DisplayText { get { int d = lastDisplay; return d == 0 ? "TẮT" : d == 1 ? "BẬT" : d == 2 ? "MỜ" : "?"; } }
 
@@ -131,6 +237,9 @@ namespace DsoftEmu
         static void Note(int kind, string what)
         {
             if (kind == Lock) locked = true; else if (kind == Unlock) locked = false;
+            if (kind == ConsoleConnect) ConsoleConnectAt = DateTime.Now;
+            Program.Mark("sự kiện Windows: " + what);
+            if (kind >= RemoteDisconnect && kind <= Unlock || kind == Other && what.StartsWith("Sự kiện phiên") || what.StartsWith("Đổi màn hình")) LastSessionChange = DateTime.Now;
             lastEvt = what; lastEvtAt = DateTime.Now;
             lock (recent) { recent.Add(new KeyValuePair<DateTime, string>(lastEvtAt, what)); if (recent.Count > 40) recent.RemoveAt(0); }
             Log.I("[sys] " + what);

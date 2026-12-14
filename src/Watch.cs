@@ -166,7 +166,7 @@ namespace DsoftEmu // Không gian tên chung của app
         void OnSys(int kind, string text)
         {
             if (kind == SysLog.Suspend) day.Sleep++;
-            if (kind == SysLog.RemoteDisconnect) day.RdpDrop++;
+            if (kind == SysLog.RemoteDisconnect) { OnRdpDisconnect(); return; }
             if (!Enabled || !Alerts || !PowerAlerts) return;
             bool running = All.Any(e => e.Running);
             if (!running) return;
@@ -178,9 +178,6 @@ namespace DsoftEmu // Không gian tên chung của app
                 case SysLog.Resume:
                     Alert("☀️", "PC thức dậy" + (SysLog.SuspendAt != DateTime.MinValue ? " sau " + Dur(DateTime.Now - SysLog.SuspendAt) + " ngủ" : "") + ". Mạng Android có thể cần ⇄ Làm mới mạng", null, false);
                     break;
-                case SysLog.RemoteDisconnect:
-                    Alert("🟠", "Phiên RDP bị NGẮT (đóng cửa sổ RDP) → giả lập có thể mất GPU / đứng hình. Lần sau dùng nút \"Ngắt RDP giữ phiên\" (Cấu hình → Treo máy)", null, false);
-                    break;
                 case SysLog.Ending:
                     Alert("🔴", text + " → giả lập sẽ bị đóng", null, false);
                     break;
@@ -189,6 +186,24 @@ namespace DsoftEmu // Không gian tên chung của app
                     Alert("🟠", text + " → giả lập có thể đứng hình / crash. " + SysLog.GpuContext(false), null, false);
                     break;
             }
+        }
+
+        // Ngắt RDP: chờ 6 giây xem phiên có được nối về màn hình thật không (nút "Ngắt RDP giữ phiên" / tscon)
+        // -> có: báo OK (giả lập giữ GPU); không: cảnh báo đóng cửa sổ RDP như cũ
+        void OnRdpDisconnect()
+        {
+            var at = DateTime.Now;
+            bool byButton = (at - SysLog.TsconAt).TotalSeconds < 60;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (!byButton) Thread.Sleep(6000);
+                bool toConsole = byButton || SysLog.ConsoleConnectAt >= at.AddSeconds(-3);
+                if (toConsole) Log.I("[sys] Ngắt RDP " + (byButton ? "bằng nút \"Ngắt RDP giữ phiên\"" : "kèm chuyển phiên về màn hình thật") + " → phiên vẫn có màn hình, giả lập giữ GPU.");
+                else day.RdpDrop++;
+                if (!Enabled || !Alerts || !PowerAlerts || !All.Any(e => e.Running)) return;
+                if (toConsole) Alert("✅", "Đã ngắt RDP giữ phiên: phiên chuyển về màn hình thật, giả lập giữ GPU (không phải đóng cửa sổ RDP).", null, false);
+                else Alert("🟠", "Phiên RDP bị NGẮT (đóng cửa sổ RDP) → giả lập có thể mất GPU / đứng hình. Lần sau dùng nút \"Ngắt RDP giữ phiên\" (thanh bên)", null, false);
+            });
         }
 
         // Cộng thời gian chạy + gửi tóm tắt khi qua mốc giờ (gọi mỗi giây)
@@ -288,6 +303,21 @@ namespace DsoftEmu // Không gian tên chung của app
         {
             new Thread(Loop) { IsBackground = true, Name = "watchdog", Priority = ThreadPriority.BelowNormal }.Start();
             new Thread(SendLoop) { IsBackground = true, Name = "discord-send", Priority = ThreadPriority.BelowNormal }.Start();
+            if (Program.PrevCrash != null && Enabled && Alerts) Alert("🔴", "App DsoftEmu bị TẮT ĐỘT NGỘT ở lần chạy trước (giả lập có thể vẫn chạy nhưng không ai giám sát).\n" + Program.PrevCrash, null, false);
+        }
+
+        /// <summary>qemu crash: chờ Windows ghi Event Log rồi lấy module gây lỗi (vd driver đồ hoạ ig9icd64.dll) -> log + Discord.</summary>
+        void CrashFault(EmulatorController e)
+        {
+            var at = DateTime.Now;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(5000);
+                var f = SysLog.AppFaults("qemu-system", at.AddMinutes(-2), DateTime.Now.AddMinutes(1));
+                if (f.Count == 0) { Log.I("[crash] Event Log không có lỗi qemu lúc " + at.ToString("HH:mm:ss")); return; }
+                foreach (var l in f) Log.I("[crash] " + l);
+                if (Enabled && Alerts) Alert("🔎", Who(e) + "Chi tiết crash (Event Log): " + f[f.Count - 1], null, false);
+            });
         }
 
         public void Stop() { quit = true; wake.Set(); }
@@ -388,7 +418,7 @@ namespace DsoftEmu // Không gian tên chung của app
             bool ok = r.Contains("time=");
             if (!ok && !r.Contains("NET_FAIL")) return; // Lệnh adb hỏng giữa chừng (không phải kết quả ping) -> bỏ qua lượt này
             NetStat(e, s, ok, r);
-            if (!ok && !s.DroidNet.Down) Log.I("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
+            if (!ok && !s.DroidNet.Down) Log.D("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
             Track(s.DroidNet, !ok, 2, 1,
                 () => { day.DroidNet++; Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng." + Ctx(), e, false); },
                 d => Alert("🟢", Who(e) + "Android có mạng lại · mất " + Dur(d), null, false));
@@ -412,7 +442,7 @@ namespace DsoftEmu // Không gian tên chung của app
             if ((now - s.NetHourAt).TotalMinutes < 60) return;
             int n = s.NetOk + s.NetFail;
             if (n > 0)
-                Log.I("[net] " + e.Label + " Android 1 giờ qua: " + n + " lần ping " + PingHost + ", rớt " + s.NetFail +
+                Log.D("[net] " + e.Label + " Android 1 giờ qua: " + n + " lần ping " + PingHost + ", rớt " + s.NetFail +
                       (s.NetOk > 0 ? ", trung bình " + (s.NetMsSum / s.NetOk).ToString("0") + " ms, cao nhất " + s.NetMsMax.ToString("0") + " ms" : "") +
                       " · PC: " + (pcNet.Down ? "MẤT MẠNG" : "có mạng"));
             s.NetOk = s.NetFail = 0; s.NetMsSum = s.NetMsMax = 0; s.NetHourAt = now;
@@ -629,6 +659,7 @@ namespace DsoftEmu // Không gian tên chung của app
             Reset(s.Console); Reset(s.DroidNet);
             s.Fp = null; s.Frozen = false;
             if (unexpected) { if (code != 0) day.Crash++; else day.Closed++; }
+            if (unexpected && code != 0) CrashFault(e); // Module gây crash từ Event Log (log luôn, Discord nếu bật)
             if (!unexpected || !Enabled || !Alerts) return;
             bool restart = code != 0 && S.GetBool("AutoRestartCrash", false);
             s.Crashed = code != 0;

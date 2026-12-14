@@ -440,11 +440,13 @@ namespace DsoftEmu
         static readonly Dictionary<int, KeyHud> on = new Dictionary<int, KeyHud>();
         readonly Func<IntPtr> target;
         readonly Func<List<Mark>> source;
-        readonly Timer tick = new Timer { Interval = 80 };
+        readonly Timer tick = new Timer { Interval = 250 }; // Bám vị trí 4 lần/giây (trước 80ms); khoá máy / chuyển phiên thì ngừng
+        IntPtr emuWnd; DateTime emuWndAt = DateTime.MinValue;
         List<Mark> cache = new List<Mark>();
         static readonly Color Key = Color.FromArgb(255, 0, 255); // Màu trong suốt
 
         public static bool IsOn(int port) { return on.ContainsKey(port); }
+        public static int Count { get { return on.Count; } }
 
         /// <summary>Bật/tắt cho máy có cổng port; trả trạng thái sau khi bấm. Gọi ở luồng giao diện.</summary>
         public static bool Toggle(int port, Func<IntPtr> target, Func<List<Mark>> source)
@@ -502,7 +504,10 @@ namespace DsoftEmu
         // Bám vùng hiển thị (client) của cửa sổ giả lập
         void Follow()
         {
-            IntPtr h = target();
+            if (SysLog.OverlayPause) return; // Không ai nhìn / Windows đang đổi phiên
+            var now = DateTime.Now;
+            if (emuWnd == IntPtr.Zero || !IsWindowVisible(emuWnd) || (now - emuWndAt).TotalSeconds >= 2) { emuWnd = target(); emuWndAt = now; } // Tìm cửa sổ thưa thôi
+            IntPtr h = emuWnd;
             RECT rc; POINT p = new POINT();
             if (h == IntPtr.Zero || IsIconic(h) || !IsWindowVisible(h) || !GetClientRect(h, out rc) || rc.R < 10 || !ClientToScreen(h, ref p))
             {

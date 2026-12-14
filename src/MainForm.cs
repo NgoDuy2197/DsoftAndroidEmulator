@@ -69,7 +69,7 @@ namespace DsoftEmu
         readonly StatsPoller stats = new StatsPoller();  // Bộ đọc số liệu qua adb
         volatile bool polling;  // Đang đọc số liệu (tránh chạy chồng)
         DateTime lastPoll = DateTime.MinValue;  // Lần đọc số liệu gần nhất
-        Button bNet, bSave, bRestart, bLoad, bAdb, bShot, bMax, bMini, bDisp, bFilter;  // Nút thao tác nhanh ở thanh bên
+        Button bNet, bRam, bSave, bRestart, bLoad, bAdb, bShot, bMax, bMini, bDisp, bFilter;  // Nút thao tác nhanh ở thanh bên
         Watchdog watch;  // Giám sát bất thường + gửi Discord
         TextBox tHook, tHookName, tRetry;  // Webhook Discord, tên máy hiện trong tin nhắn, lịch thử lại (phút)
         NumericUpDown nWatchSec, nShotMin, nScanSec, nFreeze;  // + đứng hình bao lâu thì báo
@@ -164,7 +164,7 @@ namespace DsoftEmu
                 logBox.AppendText(s + "\r\n");  // Thêm dòng log mới kèm xuống dòng
             });
             MacroRunner.Changed += () => UI(RefreshMacroList);  // Danh sách macro đang chạy thay đổi -> vẽ lại danh sách
-            timer.Tick += (s, e) => { FollowFocus(); ApplyEmuTopmost(false); SweepAdbServer(); PeriodicRestart(); RefreshRuntime(); KeepAwake(); };  // Mỗi nhịp: theo cửa sổ emulator đang focus, giữ trên cùng, cập nhật trạng thái
+            timer.Tick += (s, e) => { System.Threading.Interlocked.Exchange(ref Program.UiBeatTicks, DateTime.Now.Ticks); FollowFocus(); ApplyEmuTopmost(false); SweepAdbServer(); PeriodicRestart(); AutoCleanRam(); RefreshRuntime(); KeepAwake(); };  // Mỗi nhịp: theo cửa sổ emulator đang focus, giữ trên cùng, cập nhật trạng thái
             TopMost = S.GetBool("TopApp", false);  // App luôn trên cùng (nếu bật)
 
             DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };  // Kéo file vào: chấp nhận nếu dữ liệu là file
@@ -204,7 +204,11 @@ namespace DsoftEmu
             bAdb = SideBtn(side, "ADB", (s, e) => ToggleAdb(), "ADB tắt: game không thấy USB debugging, nhưng map phím / auto click / số liệu / cài APK không dùng được.");
             // Tiêu đề nhóm thao tác nhanh
             side.Controls.Add(new Label { Text = "THAO TÁC NHANH", ForeColor = Color.Gray, AutoSize = false, Width = 200, Height = 26, Padding = new Padding(18, 8, 0, 0), Font = new Font("Segoe UI", 8f) });
-            // Thứ tự: Lớp phủ tối -> Phóng to -> Thu nhỏ -> Chụp gửi Discord -> các nút còn lại
+            // Thứ tự: Ngắt RDP giữ phiên -> Lớp phủ tối -> Phóng to -> Thu nhỏ -> Chụp gửi Discord -> các nút còn lại
+            var bRdp = SideBtn(side, "⏏  Ngắt RDP giữ phiên", (s, e) => RdpKeep(),
+                "Rời RDP mà giả lập vẫn giữ GPU: chuyển phiên về màn hình thật của PC rồi ngắt RDP (tscon, cần Admin). Dùng thay cho nút X đóng cửa sổ RDP.");
+            bRdp.Font = new Font("Segoe UI Semibold", 9.75f);
+            bRdp.ForeColor = Color.FromArgb(255, 150, 150);  // đỏ nhạt
             bFilter = SideBtn(side, "◑  Lớp phủ tối: Tắt", (s, e) => ToggleFilter(),
                 "Phủ lên cửa sổ giả lập của máy đang chọn: làm tối + đen trắng (chỉnh ở trang Cấu hình). Chuột/phím vẫn bấm xuyên qua; không đổi gì trong Android, ảnh gửi Discord vẫn có màu.");
             bMax = SideBtn(side, "⛶  Phóng to cửa sổ", (s, e) => ToggleEmuMax(), "Phóng cửa sổ giả lập của máy đang chọn vừa màn hình (giữ tỉ lệ). Bấm lại để trả kích thước cũ.");
@@ -218,6 +222,7 @@ namespace DsoftEmu
             bMini.ForeColor = Color.FromArgb(120, 225, 160);  // xanh lá sáng
             bShot.ForeColor = Color.FromArgb(170, 180, 255);  // tím Discord sáng
             bNet = SideBtn(side, "⇄  Làm mới mạng", (s, e) => RefreshNet(), "Tắt/bật lại Wi-Fi ảo trong Android (~15s). Dùng khi mạng chậm/mất.");
+            bRam = SideBtn(side, "♻  Dọn RAM", (s, e) => CleanRam(emu, false), "Dọn RAM không tắt game/giả lập: Android tắt tiến trình nền (giữ app đang mở) + Windows nhả RAM các tiến trình khác (trừ giả lập). Phần Android cần ADB bật. Tự dọn định kỳ ở trang Cấu hình.");
             bSave = SideBtn(side, "⬇  Lưu trạng thái", (s, e) => SaveState(), "Lưu trạng thái hiện tại (Android đứng hình ~10-20s).");
             bLoad = SideBtn(side, "↺  Chạy từ bản lưu", (s, e) => RestartEmu(true), "Tắt rồi bật lại đúng trạng thái đã lưu.");
             bRestart = SideBtn(side, "⟳  Khởi động lại nhanh", (s, e) => RestartEmu(false), "Tắt rồi bật lại bằng Quick Boot, giữ nguyên trạng thái (~20-30s). Dùng khi chạy lâu bị chậm.");
@@ -415,6 +420,7 @@ namespace DsoftEmu
             int port = e.Port;
             bool now = ScreenFilter.Toggle(port, () => Watchdog.FindEmuWindow(port), S.GetInt("FilterDim", 50), S.GetBool("FilterGray", true));
             Log.I((now ? "Bật" : "Tắt") + " lớp phủ tối trên " + e.Label + ".");
+            Program.Mark((now ? "bật" : "tắt") + " lớp phủ " + (S.GetBool("FilterGray", true) ? "đen trắng" : "làm tối"));
             RefreshRuntime();
         }
 
@@ -882,6 +888,7 @@ namespace DsoftEmu
 
             bool ready = on && androidReady && uiOp == 0;  // Android sẵn sàng và không đang bật/tắt
             bNet.Enabled = bSave.Enabled = ready && !busy;  // Làm mới mạng / lưu: cần Android sẵn sàng
+            bRam.Enabled = emu.Running && uiOp == 0 && !busy && !cleaning.Contains(emu);  // Dọn RAM: cần giả lập đang chạy (phần Android cần thêm ADB)
             bRestart.Enabled = emu.Running && uiOp == 0 && !busy;  // Khởi động lại: chỉ cần emulator đang chạy
             bLoad.Enabled = uiOp == 0 && !busy && emu.HasSave;  // Chạy từ bản lưu: cần có bản lưu (tắt hay bật đều được)
             bShot.Enabled = emus.Any(Watchdog.Shootable) && !shooting;  // Chụp gửi Discord: cần ít nhất 1 máy chụp được (ghép ảnh mọi máy)
@@ -1075,6 +1082,46 @@ namespace DsoftEmu
                 if ((DateTime.Now - e.StartedAt).TotalHours < hours) continue;
                 Log.I("⟳ " + e.Label + " đã chạy " + hours + " giờ -> khởi động lại nhanh định kỳ.");
                 RestartEmu(e, false, false);
+            }
+        }
+
+        readonly HashSet<EmulatorController> cleaning = new HashSet<EmulatorController>();  // Máy đang dọn RAM (chỉ đọc/ghi ở luồng UI)
+        readonly Dictionary<EmulatorController, DateTime> lastClean = new Dictionary<EmulatorController, DateTime>();  // Lần dọn RAM gần nhất của từng máy
+
+        /// <summary>Dọn RAM 1 máy, không làm gián đoạn game (xem RamClean). auto = gọi theo lịch.
+        /// ADB tắt thì chỉ dọn phía Windows (bật ADB phải cold boot = đóng game).</summary>
+        void CleanRam(EmulatorController e, bool auto)
+        {
+            if (!e.Running || e.UiOp != 0 || cleaning.Contains(e)) return;
+            bool android = e.Ready && e.IsBooted && e.AdbOn && !e.AdbKilled;  // Phần Android dùng được không
+            cleaning.Add(e); lastClean[e] = DateTime.Now;
+            RefreshRuntime();
+            string tag = (auto ? "Tự dọn RAM" : "Dọn RAM") + (emus.Count > 1 ? " (" + e.Label + ")" : "");
+            Task.Run(() =>
+            {
+                try
+                {
+                    string a;
+                    if (android) { try { a = RamClean.CleanAndroid(e.NewAdb()); } catch (Exception ex) { a = "Android: lỗi - " + ex.Message; } }
+                    else a = "Android: bỏ qua (" + (e.Ready ? "ADB đang tắt" : "Android chưa sẵn sàng") + ")";
+                    Log.I("♻ " + tag + ": " + a + " · " + RamClean.CleanHost());
+                }
+                catch (Exception ex) { Log.I("✖ " + tag + ": " + ex.Message); }
+                UI(() => { cleaning.Remove(e); RefreshRuntime(); });
+            });
+        }
+
+        // Tự dọn RAM mỗi N phút cho mọi máy đang chạy (AutoCleanRamMin, 0 = tắt - mặc định)
+        void AutoCleanRam()
+        {
+            int min = S.GetInt("AutoCleanRamMin", 0);
+            if (min <= 0) return;
+            foreach (var e in emus.ToArray())
+            {
+                if (!e.Running || !e.IsBooted || e.Busy || e.UiOp != 0) continue;
+                DateTime t;
+                if (!lastClean.TryGetValue(e, out t)) { lastClean[e] = DateTime.Now; continue; }  // Lần đầu: lấy mốc từ lúc thấy máy chạy
+                if ((DateTime.Now - t).TotalMinutes >= min) CleanRam(e, true);
             }
         }
 
@@ -1351,6 +1398,13 @@ namespace DsoftEmu
             nPr.ValueChanged += (s, e) => { S.Set("PeriodicRestartHours", (int)nPr.Value); S.Save(); };
             prRow.Controls.Add(nPr);
             opts.Controls.Add(prRow);
+            // Tự dọn RAM định kỳ (không tắt game/giả lập)
+            var acRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
+            acRow.Controls.Add(new Label { AutoSize = true, Text = "Tự dọn RAM mỗi (phút, 0 = tắt; không tắt game, phần Android cần ADB)", Margin = new Padding(3, 6, 6, 0) });
+            var nAc = Num(0, 1440, S.GetInt("AutoCleanRamMin", 0), 5);
+            nAc.ValueChanged += (s, e) => { S.Set("AutoCleanRamMin", (int)nAc.Value); S.Save(); };
+            acRow.Controls.Add(nAc);
+            opts.Controls.Add(acRow);
             // Kiểu điều khiển (map phím / auto click): áp dụng ngay, nối lại input
             var inRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
             inRow.Controls.Add(new Label { AutoSize = true, Text = "Điều khiển (map phím / auto click) qua", Margin = new Padding(3, 6, 6, 0) });
@@ -1431,7 +1485,7 @@ namespace DsoftEmu
             bool on = want && n > 0;
             if (on == capOn) return;
             capOn = on;
-            Log.I(on ? "⏬ Treo máy: giới hạn CPU giả lập còn " + pct + "% (không chạm chuột/phím " + min + " phút)."
+            Log.D(on ? "⏬ Treo máy: giới hạn CPU giả lập còn " + pct + "% (không chạm chuột/phím " + min + " phút)."
                      : "⏫ Bỏ giới hạn CPU giả lập" + (run ? " (có thao tác / đổi cài đặt)." : "."));
         }
 
@@ -1513,6 +1567,7 @@ namespace DsoftEmu
                     "• Cần quyền Admin. Muốn vào lại thì cứ kết nối RDP như bình thường.", "Ngắt RDP giữ phiên",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             Log.I("Ngắt RDP giữ phiên: chuyển phiên " + Process.GetCurrentProcess().SessionId + " về màn hình thật...");
+            SysLog.TsconAt = DateTime.Now;  // Giám sát biết lần ngắt RDP sắp tới là do nút này (không báo "đóng cửa sổ RDP")
             Task.Run(() => { string err = Power.RdpToConsole(); if (err != null) Log.I("✖ Ngắt RDP giữ phiên lỗi: " + err); });
         }
 
@@ -2268,6 +2323,7 @@ namespace DsoftEmu
                 if (r == DialogResult.Cancel) { e.Cancel = true; return; }  // Cancel = không đóng form
                 if (r == DialogResult.Yes) Task.WaitAll(running.Select(x => Task.Run(() => x.Stop())).ToArray());  // Yes = tắt hết (song song)
             }
+            Program.MarkClosing();  // Thoát có chủ đích -> tiến trình canh không mở lại app
             timer.Stop();  // Dừng timer
             ScreenFilter.Off(-1);  // Gỡ mọi lớp phủ
             KeyHud.Off(-1);  // Gỡ lớp tên phím
