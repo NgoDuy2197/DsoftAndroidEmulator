@@ -155,6 +155,8 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
         readonly string baseDir; // Thư mục gốc của ứng dụng, dùng để tính đường dẫn tương đối
         Process proc; // Tiến trình emulator.exe hiện tại
         volatile bool stopping; // Cờ báo người dùng chủ động dừng (để không tự khởi động lại)
+        DateTime dnsReloadAt; // Lần cuối ghi "[net] emulator nạp lại DNS" (gộp cả khối dòng in liền nhau)
+        int shutReqLogged; // 1 = đã ghi "[sys] Emulator nhận lệnh tắt" trong phiên này
         int autoRestarts; // Số lần đã tự khởi động lại liên tiếp sau crash
 
         public event Action Booted; // Sự kiện phát ra khi Android boot xong
@@ -715,6 +717,7 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
             string gpuMode = RunGpu;
             ThreadPool.QueueUserWorkItem(_ => LogI("[gpu] Bắt đầu -gpu " + gpuMode + " · " + SysLog.GpuContext(true)));
             stopping = false; // Xoá cờ dừng chủ động
+            shutReqLogged = 0; // Phiên mới: chưa ghi lệnh tắt
             // Chạy emulator.exe với tham số và biến môi trường, xử lý từng dòng output
             proc = Proc.Start(EmulatorExe, a.ToString(), Env(), line =>
             {
@@ -726,6 +729,12 @@ namespace DsoftEmu // Không gian tên chung của ứng dụng
                 else if (line.Contains("GPU cannot be used for hardware rendering")) gpuBad = true; // GPU thật không dùng được (BootWatch xử lý)
                 // Chạy trong phiên RDP đã ngắt / không có driver OpenGL: emulator in 2 dòng này rồi treo, không boot (chỉ thấy ở lần lỗi trong log)
                 else if (line.Contains("OpenGL Core Profile not supported") || line.Contains("Could not find wglGetExtensionsString")) gpuBad = true;
+                // Emulator nạp lại DNS của Windows (khi mạng Windows đổi): ghi giờ để đối chiếu lúc Android rớt mạng (emulator.log không có giờ)
+                else if (line.Contains("IPv4 server found") && (DateTime.Now - dnsReloadAt).TotalSeconds > 10)
+                { dnsReloadAt = DateTime.Now; Log.D("[net] " + Label + ": emulator nạp lại DNS của Windows (" + line.Trim() + ")"); }
+                // Emulator nhận lệnh tắt (đóng cửa sổ / Alt+F4 / tín hiệu) mà app không dừng: chụp trạng thái NGAY (lúc thoát đã trễ ~5s vì lưu snapshot)
+                else if (!stopping && line.Contains("shutdown gracefully before kill") && Interlocked.Exchange(ref shutReqLogged, 1) == 0)
+                    ThreadPool.QueueUserWorkItem(_ => { try { LogI("[sys] Emulator nhận lệnh tắt (không phải từ app): " + SysLog.Snapshot()); } catch { } });
                 GpuTrace(line); // Ghi dấu GPU: thông tin card lúc khởi động, lỗi GPU kèm bối cảnh
                 string u = line.ToUpperInvariant(); // Chuyển chữ hoa để so khớp không phân biệt hoa thường
                 if (u.Contains("ERROR") || u.Contains("FATAL") || u.Contains("PANIC")) ShowEmuError(line); // Chỉ đẩy dòng lỗi lên log giao diện (có giới hạn)

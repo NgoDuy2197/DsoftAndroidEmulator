@@ -133,6 +133,7 @@ namespace DsoftEmu // Không gian tên chung của app
             // Thống kê ping trong Android theo giờ (để thấy rớt gói lẻ tẻ) + các lần ping lỗi gần đây (kèm vào chẩn đoán đứng hình)
             public int NetOk, NetFail; public double NetMsSum, NetMsMax; public DateTime NetHourAt = DateTime.Now;
             public readonly List<DateTime> NetFails = new List<DateTime>();
+            public string NetDiag; // Chẩn đoán lúc Android bắt đầu rớt mạng (kèm vào cảnh báo)
         }
         readonly Dictionary<EmulatorController, Inst> inst = new Dictionary<EmulatorController, Inst>();
         DateTime nextCheck, nextShot = DateTime.MaxValue;
@@ -418,10 +419,45 @@ namespace DsoftEmu // Không gian tên chung của app
             bool ok = r.Contains("time=");
             if (!ok && !r.Contains("NET_FAIL")) return; // Lệnh adb hỏng giữa chừng (không phải kết quả ping) -> bỏ qua lượt này
             NetStat(e, s, ok, r);
-            if (!ok && !s.DroidNet.Down) Log.D("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
+            if (!ok && !s.DroidNet.Down)
+            {
+                Log.D("[net] " + e.Label + ": ping " + PingHost + " trong Android không phản hồi (lần " + (s.DroidNet.Bad + 1) + ")");
+                // Lần rớt đầu: xem gãy ở khâu nào ngay lúc đang rớt (mạng hay tự hồi sau ~1 phút, đợi báo thì đã hết dấu vết)
+                if (s.DroidNet.Bad == 0) { s.NetDiag = NetDiag(e); Log.D("[net] " + e.Label + " chẩn đoán: " + s.NetDiag); }
+            }
             Track(s.DroidNet, !ok, 2, 1,
-                () => { day.DroidNet++; Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng." + Ctx(), e, false); },
+                () => { day.DroidNet++; Alert("🔴", Who(e) + "Android mất mạng (PC vẫn có mạng). Thử ⇄ Làm mới mạng." + (s.NetDiag != null ? "\n🔎 " + s.NetDiag : "") + Ctx(), e, false); },
                 d => Alert("🟢", Who(e) + "Android có mạng lại · mất " + Dur(d), null, false));
+        }
+
+        /// <summary>Android rớt mạng mà PC vẫn có: tìm khâu bị gãy. Đường đi: Android -> Wi-Fi ảo (gateway) -> netsimd trên PC (NAT) -> Internet.
+        /// Gateway không trả lời = Wi-Fi ảo / netsimd gãy; gateway trả lời nhưng IP ngoài không = NAT trên PC; chỉ tên miền lỗi = DNS.</summary>
+        string NetDiag(EmulatorController e)
+        {
+            var sb = new StringBuilder();
+            try { sb.Append("netsimd trên PC: ").Append(System.Diagnostics.Process.GetProcessesByName("netsimd").Length > 0 ? "đang chạy" : "KHÔNG CHẠY"); } catch { }
+            string r = e.NewAdb().Shell("\"gw=$(ip route get 8.8.8.8 2>/dev/null | grep -o 'via [0-9.]*' | cut -d' ' -f2); echo GW=$gw; " +
+                "if [ $gw ]; then ping -c1 -W1 $gw >/dev/null 2>&1 && echo GW_OK || echo GW_FAIL; fi; " +
+                "ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 && echo IP2_OK || echo IP2_FAIL; " +
+                "ping -c1 -W2 google.com 2>&1 | grep -q 'unknown host' && echo DNS_FAIL || echo DNS_OK; " +
+                "echo WIFI=$(cmd wifi status 2>/dev/null | head -1)\"", 15000) ?? "";
+            if (!r.Contains("IP2_")) return sb.Append(" · không chạy được lệnh trong Android (adb lỗi)").ToString();
+            string gw = Val(r, "GW=");
+            if (gw.Length == 0) sb.Append(" · Android KHÔNG có đường ra Internet (Wi-Fi ảo mất kết nối)");
+            else sb.Append(" · gateway Wi-Fi ảo ").Append(gw).Append(r.Contains("GW_OK") ? " trả lời" : " KHÔNG trả lời (Wi-Fi ảo / netsimd gãy)");
+            sb.Append(" · ping 1.1.1.1 ").Append(r.Contains("IP2_OK") ? "OK" : "lỗi");
+            sb.Append(" · DNS ").Append(r.Contains("DNS_FAIL") ? "LỖI (không phân giải được tên miền)" : "OK");
+            string wifi = Val(r, "WIFI="); if (wifi.Length > 0) sb.Append(" · Wi-Fi: ").Append(wifi.Length > 80 ? wifi.Substring(0, 80) : wifi);
+            if (SysLog.NetChangedAt != DateTime.MinValue) sb.Append(" · Windows đổi địa chỉ mạng lần cuối ").Append(SysLog.NetChangedAt.ToString("dd/MM HH:mm:ss"));
+            return sb.ToString();
+        }
+
+        // Giá trị sau "key" tới hết dòng (rỗng nếu không có)
+        static string Val(string text, string key)
+        {
+            int i = text.IndexOf(key); if (i < 0) return "";
+            int j = text.IndexOfAny(new[] { '\r', '\n' }, i); if (j < 0) j = text.Length;
+            return text.Substring(i + key.Length, j - i - key.Length).Trim();
         }
 
         // Cộng thống kê ping Android; mỗi giờ ghi 1 dòng [net] (số lần, rớt, ping trung bình / cao nhất)

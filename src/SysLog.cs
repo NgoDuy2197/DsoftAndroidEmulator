@@ -97,6 +97,10 @@ namespace DsoftEmu
             };
             SystemEvents.SessionEnding += (s, e) => Note(Ending, "Windows sắp " + (e.Reason == SessionEndReasons.Logoff ? "ĐĂNG XUẤT" : "TẮT/KHỞI ĐỘNG LẠI"));
             SystemEvents.DisplaySettingsChanged += (s, e) => Note(Other, "Đổi màn hình/độ phân giải: " + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width + "x" + System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height + " · " + ScreensText());
+            // Mạng Windows đổi địa chỉ (DHCP gia hạn, IPv6 tạm, VPN...): emulator nạp lại DNS -> Android có thể rớt mạng chốc lát
+            lastNet = NetText();
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += (s, e) => NetChanged(null);
+            System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += (s, e) => NetChanged(e.IsAvailable ? "có mạng lại" : "MẤT MẠNG (không card mạng nào hoạt động)");
             Log.I("[sys] Phiên Windows: " + (SystemInformation.TerminalServerSession ? "ĐIỀU KHIỂN TỪ XA (RDP)" : "tại máy") + ", session " + Process.GetCurrentProcess().SessionId);
             WatchGpuEvents();
         }
@@ -232,6 +236,46 @@ namespace DsoftEmu
                 return l.Count == 0 ? "không thấy" : string.Join("; ", l);
             }
             catch (Exception ex) { return "lỗi WMI: " + ex.Message; }
+        }
+
+        /// <summary>Lần cuối Windows báo đổi địa chỉ mạng (kể cả chỉ IPv6). MinValue = chưa thấy.</summary>
+        public static DateTime NetChangedAt = DateTime.MinValue;
+        static string lastNet = "";
+        static readonly object netLk = new object();
+
+        // Đổi IPv4 / gateway / mất-có mạng -> sự kiện Windows (vào log + kèm cảnh báo); chỉ đổi IPv6 -> ghi diag (hay xảy ra, tránh ồn)
+        static void NetChanged(string what)
+        {
+            try
+            {
+                NetChangedAt = DateTime.Now;
+                string now = NetText();
+                bool same;
+                lock (netLk) { same = now == lastNet; lastNet = now; }
+                if (what == null && same) { Log.D("[net] Windows báo đổi địa chỉ mạng (IPv4 không đổi, có thể IPv6): " + now); return; }
+                Note(Other, "Mạng Windows: " + (what ?? "đổi địa chỉ IPv4/gateway") + " · " + now);
+            }
+            catch { }
+        }
+
+        // Card mạng đang bật có IPv4: tên, địa chỉ, gateway
+        static string NetText()
+        {
+            try
+            {
+                var l = new List<string>();
+                foreach (var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (n.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up || n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                    var p = n.GetIPProperties();
+                    var v4 = p.UnicastAddresses.Where(a => a.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(a => a.Address.ToString()).ToList();
+                    if (v4.Count == 0) continue;
+                    var gw = p.GatewayAddresses.Where(g => g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(g => g.Address.ToString()).FirstOrDefault();
+                    l.Add(n.Name + " " + string.Join(",", v4) + (gw != null ? " gw " + gw : ""));
+                }
+                return l.Count == 0 ? "không có card mạng IPv4" : string.Join("; ", l);
+            }
+            catch (Exception ex) { return "lỗi đọc card mạng: " + ex.Message; }
         }
 
         static void Note(int kind, string what)
